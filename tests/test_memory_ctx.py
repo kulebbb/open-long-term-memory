@@ -222,7 +222,7 @@ class MemoryCtxTestCase(unittest.TestCase):
 
     def test_hook_bypasses_sync_cache_and_ahead_is_not_cached(self) -> None:
         bare = self.root / "origin.git"
-        _git(self.root, "init", "--bare", "-q", str(bare))
+        _git(self.root, "init", "--bare", "-q", "-b", "main", str(bare))
         _git(self.mem, "remote", "add", "origin", str(bare))
         _git(self.mem, "push", "-q", "-u", "origin", "main")
 
@@ -234,7 +234,7 @@ class MemoryCtxTestCase(unittest.TestCase):
 
         # Advance origin from a second clone; Hook mode must see SYNCED immediately (bypass cache).
         other = self.root / "other"
-        _git(self.root, "clone", "-q", str(bare), str(other))
+        _git(self.root, "clone", "-q", "-b", "main", str(bare), str(other))
         _git(other, "config", "user.name", "Other")
         _git(other, "config", "user.email", "other@example.com")
         (other / "profile" / "profile-remote-new.md").write_text(

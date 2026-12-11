@@ -31,7 +31,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _setup_repo_with_remote(root: Path) -> tuple[Path, Path, Path]:
     bare = root / "origin.git"
-    _git(root, "init", "--bare", "-q", str(bare))
+    _git(root, "init", "--bare", "-q", "-b", "main", str(bare))
 
     clone_a = root / "clone_a"
     clone_a.mkdir()
@@ -71,7 +71,7 @@ def _setup_repo_with_remote(root: Path) -> tuple[Path, Path, Path]:
     _git(clone_a, "push", "-q", "-u", "origin", "main")
 
     clone_b = root / "clone_b"
-    _git(root, "clone", "-q", str(bare), str(clone_b))
+    _git(root, "clone", "-q", "-b", "main", str(bare), str(clone_b))
     _git(clone_b, "config", "user.name", "Agent B")
     _git(clone_b, "config", "user.email", "b@example.com")
     return bare, clone_a, clone_b
