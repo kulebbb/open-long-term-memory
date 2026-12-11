@@ -31,6 +31,7 @@ class MemoryIndexTestCase(unittest.TestCase):
         self,
         relative_path: str,
         body: str = "Conclusion: A synthetic fact for testing.",
+        title: str = "Test memory",
         **overrides: object,
     ) -> Path:
         path = self.root / relative_path
@@ -70,7 +71,7 @@ class MemoryIndexTestCase(unittest.TestCase):
             else:
                 rendered = str(value)
             lines.append(f"{key}: {rendered}")
-        lines.extend(["---", "", "# Test memory", "", textwrap.dedent(body).strip(), ""])
+        lines.extend(["---", "", f"# {title}", "", textwrap.dedent(body).strip(), ""])
         path.write_text("\n".join(lines), encoding="utf-8")
         return path
 
@@ -214,6 +215,138 @@ class MemoryIndexTestCase(unittest.TestCase):
         self.assertIn("profile-visible", standing)
         self.assertNotIn("ignored", index)
         self.assertNotIn("ignored", standing)
+
+    def test_generates_radar_and_inline_comment_with_hash_in_list(self) -> None:
+        self.create_project()
+        self.write_memory(
+            "people/person-example-alice.md",
+            title="Alice Example",
+            body="Conclusion: Maintains the synthetic test fixtures.",
+            projects=["demo"],
+        )
+        self.write_memory(
+            "profile/profile-global-rule.md",
+            title="Global rule",
+            body="Conclusion: Applies across all projects.",
+        )
+        self.write_memory(
+            "profile/profile-project-only.md",
+            title="Demo-only rule",
+            body="Conclusion: Scoped to demo only.",
+            projects=["demo"],
+        )
+        # Verify `#` inside quoted inline list is not treated as a trailing comment.
+        special = self.write_memory(
+            "decisions/dec-2026-01-20-hash-tag.md",
+            projects=["demo"],
+        )
+        special.write_text(
+            special.read_text(encoding="utf-8").replace(
+                "tags: [test]", 'tags: ["release #1", stable] # trailing comment'
+            ),
+            encoding="utf-8",
+        )
+
+        result = self.run_indexer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        radar = (self.root / "moc" / "radar.md").read_text(encoding="utf-8")
+        self.assertIn("People: Alice Example", radar)
+        self.assertIn("Projects: demo", radar)
+        self.assertIn("Global rule", radar)
+        self.assertNotIn("Demo-only rule", radar)
+
+    def test_verified_review_after_and_repos_validation(self) -> None:
+        self.create_project()
+        self.write_memory(
+            "decisions/dec-2026-01-21-bad-dates.md",
+            projects=["demo"],
+            verified="not-a-date",
+            review_after="next-month",
+            repos=["org/demo"],
+        )
+
+        result = self.run_indexer()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("verified must be a valid YYYY-MM-DD", result.stderr)
+        self.assertIn("review_after must be a valid YYYY-MM-DD date or `never`", result.stderr)
+        self.assertIn("repos is only used on `project` entries", result.stderr)
+
+    def test_stale_audit_five_tiers_exemption_and_limit(self) -> None:
+        self.create_project()
+        # P1: review_after due
+        self.write_memory(
+            "profile/profile-due.md",
+            updated="2026-02-20",
+            review_after="2026-02-25",
+        )
+        # Exempt via review_after: never
+        self.write_memory(
+            "open-loops/open-exempt.md",
+            projects=["demo"],
+            updated="2025-01-01",
+            review_after="never",
+        )
+        # P2: overdue open-loop (>= 21d)
+        self.write_memory(
+            "open-loops/open-overdue.md",
+            projects=["demo"],
+            updated="2026-01-15",
+        )
+        # P3: paused English decision + linked active profile
+        self.write_memory(
+            "decisions/dec-2026-02-10-paused-feature.md",
+            title="Temporary feature rollout on hold",
+            body="Conclusion: Paused pending design review.",
+            projects=["demo"],
+            updated="2026-02-10",
+            tags=["paused"],
+        )
+        self.write_memory(
+            "profile/profile-linked-paused.md",
+            updated="2026-02-15",
+            links=["dec-2026-02-10-paused-feature"],
+        )
+        # P3: stale edge pointing to superseded record
+        self.write_memory(
+            "decisions/dec-2026-01-01-old.md",
+            projects=["demo"],
+            status="superseded",
+            updated="2026-01-10",
+        )
+        self.write_memory(
+            "decisions/dec-2026-01-10-new.md",
+            projects=["demo"],
+            supersedes="dec-2026-01-01-old",
+            updated="2026-02-25",
+        )
+        self.write_memory(
+            "journal/journal-2026-02-20-stale-link.md",
+            projects=["demo"],
+            updated="2026-02-20",
+            links=["dec-2026-01-01-old"],
+        )
+        # Verified recently should suppress aging
+        self.write_memory(
+            "open-loops/open-verified.md",
+            projects=["demo"],
+            updated="2026-01-01",
+            verified="2026-02-25",
+        )
+
+        full = self.run_indexer("--stale", "--as-of", "2026-03-01")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("[P1 Review due] profile-due", full.stdout)
+        self.assertIn("[P2 Overdue open-loop] open-overdue", full.stdout)
+        self.assertIn("[P3 Linked paused] profile-linked-paused", full.stdout)
+        self.assertIn("[P3 Stale edge] journal-2026-02-20-stale-link", full.stdout)
+        self.assertNotIn("open-exempt", full.stdout)
+        self.assertNotIn("open-verified", full.stdout)
+
+        limited = self.run_indexer("--stale", "--as-of", "2026-03-01", "--limit", "2")
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertIn("showing top 2", limited.stdout)
+        self.assertIn("profile-due", limited.stdout)
+        self.assertIn("open-overdue", limited.stdout)
 
 
 class RepositoryFixtureTest(unittest.TestCase):

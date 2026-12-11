@@ -4,6 +4,8 @@ type: open-loop
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# verified: YYYY-MM-DD        # optional: last human check confirming still waiting
+# review_after: YYYY-MM-DD    # optional: scheduled follow-up date or `never`
 author: user
 tags: [example]
 projects: [sample-app]

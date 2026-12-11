@@ -33,10 +33,13 @@ type: decision
 status: active
 created: 2026-01-15
 updated: 2026-01-15
+verified: 2026-02-01            # 可选：最后人工复核确认仍有效的日期（不冲掉业务 updated）
+review_after: 2026-04-01        # 可选：约定到期复核日（YYYY-MM-DD），或填 never 表示永久免检
 author: user
 tags: [example, architecture]
 projects: [sample-app]
 people: [person-example-maintainer]
+repos: [example-org/sample-app] # 仅 project 可选：Git 远端 owner/repo 或路径后缀，供 memory-ctx 自动匹配
 links: [journal-2026-01-16-example-kickoff]
 contradicts: []
 supersedes: null
@@ -76,10 +79,13 @@ confirm_required: true
 | `status` | `active`、`superseded` 或 `archived` |
 | `created` | 创建日期，格式 `YYYY-MM-DD` |
 | `updated` | 最后一次有意义更新的日期 |
+| `verified` | 可选：最后一次人工复核确认仍有效的日期（`YYYY-MM-DD`，不覆盖业务 `updated`） |
+| `review_after` | 可选：约定复核日期（`YYYY-MM-DD`），或 `never` 表示永久免检 |
 | `author` | 用户记录写 `user`；Agent 记录写自己的稳定短名 |
 | `tags` | 用于检索的自由标签 |
 | `projects` | `projects/` 下的项目目录名 |
 | `people` | 已存在的 `person` 记录 ID |
+| `repos` | 仅 `project` 可选：Git `owner/repo`、远端地址、仓库名或本地路径后缀，供 `memory-ctx.sh` 自动对号入座 |
 | `links` | 相关事实 ID，无方向语义 |
 | `contradicts` | 与本条冲突、尚未定论的 ID |
 | `supersedes` | 被本条替代的旧事实 ID |
@@ -188,6 +194,7 @@ python3 scripts/build_memory_index.py --check
 - `moc/open-loops.md`：active open-loop
 - `moc/journal.md`：active 与 superseded journal
 - `moc/unfiled.md`：缺 project/person 锚的 active decision/open-loop
+- `moc/radar.md`：三行 L0 记忆雷达（活跃人物、活跃项目与未挂单项目锚点的全局专题 profile，仅触发词不含正文）
 - `moc/project-<slug>.md`：每个项目的聚合页
 
 项目聚合页包含项目文件、决定、未结、时间笔记和相关人物。项目至少有一条 active 事实时才会生成。
@@ -213,6 +220,51 @@ python3 scripts/build_memory_index.py --suggest-links <id>
 
 关系不会自动写入。只把用户确认相关的 ID 加入 `links:`。错边比缺边更难清理。
 
+## 开工定位、盘中检索与 Hook 注入
+
+日常会话无需预读完整 Skill 或全库索引，统一通过轻量只读入口操作：
+
+```bash
+sh scripts/memory-ctx.sh "$PWD"          # 开工定位：节流同步 + 匹配项目聚合页 + 三行记忆雷达
+sh scripts/memory-ctx.sh --hook          # SessionStart Hook 适配器（自动识别 Antigravity / Claude Code）
+sh scripts/memory-ctx.sh query <关键词>  # 盘中检索：1–3 条自动展开全文及关系链，更多则输出 L1 摘要
+sh scripts/memory-ctx.sh stale --limit 5 # 只读尘封体检
+```
+
+项目匹配优先按 `project` 文件的 `repos` 字段（精确 Git `owner/repo` → 多段本地路径后缀 → 单段仓库名），未命中时兜底按 `<slug>` 匹配 Git 根目录和祖先目录。
+
+## 尘封记忆体检与复核
+
+脱离当前项目或对话场景后，旧待办与阶段性决定容易一直挂着 `active`。框架**不做按时间一刀切的自动遗忘或静默归档**，而是提供只读体检命令：
+
+```bash
+sh scripts/memory-ctx.sh stale [--limit 5] [--as-of YYYY-MM-DD]
+python3 scripts/build_memory_index.py --stale [--limit 5] [--as-of YYYY-MM-DD]
+```
+
+五级客观信号（按 `max(updated, verified, created)` 计算未动天数；`review_after: never` 永久豁免；未到期的 `review_after` 暂缓催促）：
+
+1. **P1 到期复核**：到达约定 `review_after: YYYY-MM-DD` 且 `verified` 尚未覆盖该日期。
+2. **P2 超期未结**：`open-loop` ≥ 21 天未更新/复核。
+3. **P3 关联暂停 / 失效连边**：`profile` 关联了暂停态 `decision` 仍处于生效态，或 `links`/`people` 仍指向 `superseded` 旧记录。
+4. **P4 阶段决策与时间笔记**：含临时/暂停信号（中英文均识别）的 `decision` ≥ 30 天，`journal` ≥ 45 天，普通 `decision` ≥ 60 天。
+5. **P5 季度巡检**：`profile` / `person` / `project` ≥ 90 天低频复核。
+
+人工确认后的四种写回动作：
+
+- 已完结/作废 → 改 `status: archived`，更新 `updated` 并补一句说明。
+- 被新决定推翻 → 新建记录并设 `supersedes: <old-id>`，旧记录改 `status: superseded`。
+- 仍有效 → 只补/刷 `verified: YYYY-MM-DD`（**不改 `updated`**），清除或顺延已到期的 `review_after`。
+- 明确免催 → 设 `review_after: never`。
+
+## 多 Agent 并行隔离与加锁提交
+
+多 Agent 并行试错（多 worktree、多窗口、子任务）不得直接写 `main`，通过三个原语防污染与防并发冲突：
+
+1. **候选隔离池（`inbox/`，被 `.gitignore` 忽略）**：并行 Agent 只读 `main`，通过 `sh scripts/memory-inbox.sh propose` 提交提案，附带通用验真等级（`unverified` / `user-confirmed` / `verified-test` / `merged-commit` / `cross-checked`）和 `evidence`（`profile` / `person` 强制 `user-confirmed`）。提案不参与日常召回，`memory-ctx.sh` 开工时仅提示一行待归并数量。
+2. **无状态带锁归并**：任意总控、收尾会话或巡检按 `list` → `inspect`（自动扫描 `main` 中同 ID 冲突和相似 `active` 记忆）→ `promote --commit` / `--supersede` / `--contradict` / `drop` / `prune` 完成归并。
+3. **内核级加锁提交与派生索引自愈（`scripts/memory-commit.sh`）**：通过 `.memory-lock/write.lock`（`fcntl.flock`）串行化同机写入；`DIVERGED` rebase 时若冲突 100% 落在派生索引块且不碰标记外人手写文字，自动重建索引继续；正文冲突立刻 `git rebase --abort` 交由人工裁决。
+
 ## 多机同步
 
 读写前运行：
@@ -232,7 +284,7 @@ sh scripts/memory-sync.sh
 
 脚本不会 force-push、merge、rebase，也不会修改未提交文件。
 
-遇到 `DIVERGED` 应停下问用户。正常恢复流程最多允许执行一次 `git pull --rebase origin main`；冲突时立刻 `git rebase --abort`，展示双方内容，禁止 force-push。
+遇到 `DIVERGED` 应停下问用户。正常恢复流程可运行一次 `sh scripts/memory-commit.sh --rebase-only`（仅派生索引冲突会自动重建；正文冲突立刻中止）；禁止 force-push。
 
 ## 校验汇总
 
@@ -242,7 +294,8 @@ sh scripts/memory-sync.sh
 - ID 非法或重复
 - 文件名不等于 ID
 - 目录与 type 不符
-- type、status 或日期非法
+- type、status 或日期非法（含 `verified`）
+- `review_after` 既不是合法日期也不是 `never`
 - `links`、`contradicts` 或 `supersedes` 指向不存在的 ID
 - 项目 slug 不存在
 - 索引标记不是恰好一对
@@ -252,6 +305,7 @@ sh scripts/memory-sync.sh
 
 - 缺 project/person 锚
 - `people` 不是 person 记录
+- 非 `project` 记录填写了 `repos`
 - `source` 非法
 - `supersedes` 目标仍为 active
 - 缺 `updated`

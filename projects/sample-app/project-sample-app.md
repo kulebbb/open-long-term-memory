@@ -8,6 +8,7 @@ author: example-agent
 tags: [example, demo]
 projects: [sample-app]
 people: [person-example-maintainer]
+repos: [example-org/sample-app]
 links: [dec-2026-01-18-example-stack, journal-2026-01-16-example-kickoff]
 contradicts: []
 supersedes: null

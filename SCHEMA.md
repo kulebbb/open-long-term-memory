@@ -33,10 +33,13 @@ type: decision
 status: active
 created: 2026-01-15
 updated: 2026-01-15
+verified: 2026-02-01            # optional: last human review confirming still valid (do not bump updated)
+review_after: 2026-04-01        # optional: scheduled review date (YYYY-MM-DD) or `never`
 author: user
 tags: [example, architecture]
 projects: [sample-app]
 people: [person-example-maintainer]
+repos: [example-org/sample-app] # optional, `project` type only: Git owner/repo or path suffix for memory-ctx
 links: [journal-2026-01-16-example-kickoff]
 contradicts: []
 supersedes: null
@@ -76,10 +79,13 @@ Recommended fields:
 | `status` | `active`, `superseded`, or `archived` |
 | `created` | Creation date in `YYYY-MM-DD` format |
 | `updated` | Last meaningful update date in `YYYY-MM-DD` format |
+| `verified` | Optional date (`YYYY-MM-DD`) when a human last confirmed the entry is still valid (does not overwrite business `updated`) |
+| `review_after` | Optional review date (`YYYY-MM-DD`) for `--stale`, or `never` for permanent exemption |
 | `author` | `user`, or the short name of the agent that recorded the fact |
 | `tags` | Free-form retrieval tags |
 | `projects` | Project directory slugs under `projects/` |
 | `people` | IDs of existing `person` records |
+| `repos` | Optional (`project` only): Git `owner/repo`, remote URL, repo name, or local path suffix used by `memory-ctx.sh` for automatic project matching |
 | `links` | Related memory IDs; direction-free |
 | `contradicts` | IDs of conflicting facts that have not been resolved |
 | `supersedes` | ID of the fact replaced by this one |
@@ -188,6 +194,7 @@ Generated outputs:
 - `moc/open-loops.md`: active open loops
 - `moc/journal.md`: active and superseded journal records
 - `moc/unfiled.md`: active decisions/open loops with no anchors
+- `moc/radar.md`: 3-line L0 trigger list (active people, active projects, and cross-project/unanchored profile topics; no body text)
 - `moc/project-<slug>.md`: one aggregation page per project
 
 Project aggregation pages collect the project file, decisions, open loops, journal notes, and related people. A page is generated when a project has at least one active fact.
@@ -213,6 +220,51 @@ Candidates must score at least 2. Archived records and project container files a
 
 Relations are not added automatically. Show candidates to the user and add only confirmed IDs. A wrong edge is worse than no edge.
 
+## Startup context, progressive query, and Hooks
+
+For routine sessions, use the unified read-only CLI instead of loading Skills or full MOCs up front:
+
+```bash
+sh scripts/memory-ctx.sh "$PWD"          # One-step startup: throttled sync + matched project MOC + 3-line radar
+sh scripts/memory-ctx.sh --hook          # SessionStart Hook adapter (auto-detects Antigravity / Claude Code JSON)
+sh scripts/memory-ctx.sh query <term...> # Mid-chat lookup: L2 expansion for 1-3 hits with relations, L1 list otherwise
+sh scripts/memory-ctx.sh stale --limit 5 # Read-only stale memory audit
+```
+
+Project matching checks `project` records' `repos` field first (exact Git `owner/repo` -> multi-segment path suffix -> bare repo name), then falls back to `<slug>` against the Git root and ancestor directories.
+
+## Stale memory audit and verification
+
+Old open loops and temporary decisions can linger as `active` once a team moves on to other projects. The framework never forgets or auto-archives entries by age; instead it provides a read-only audit:
+
+```bash
+sh scripts/memory-ctx.sh stale [--limit 5] [--as-of YYYY-MM-DD]
+python3 scripts/build_memory_index.py --stale [--limit 5] [--as-of YYYY-MM-DD]
+```
+
+Five priority tiers (measured from `max(updated, verified, created)`; `review_after: never` is permanently exempt; future `review_after` dates snooze the entry):
+
+1. **P1 Review due**: `review_after: YYYY-MM-DD` reached and not yet verified on or after that date.
+2. **P2 Overdue open-loop**: `open-loop` untouched for >= 21 days.
+3. **P3 Linked paused / stale edge**: active `profile` linked to a paused/on-hold `decision`, or `links` / `people` pointing to a `superseded` record.
+4. **P4 Temporary decision / aging journal / aging decision**: temporary/paused `decision` >= 30 days, `journal` >= 45 days, standard `decision` >= 60 days.
+5. **P5 Quarterly check**: `profile`, `person`, or `project` >= 90 days.
+
+Four writeback actions after human confirmation:
+
+- Completed or obsolete -> set `status: archived`, update `updated`, and append a one-line note.
+- Overturned -> write a new record with `supersedes: <old-id>` and mark the old record `status: superseded`.
+- Still valid as-is -> set/refresh `verified: YYYY-MM-DD` (**do not bump `updated`**) and clear/advance any expired `review_after`.
+- Explicitly exempt from reminders -> set `review_after: never`.
+
+## Multi-agent isolation and locked commits
+
+Parallel agents, subagents, or worktrees must not write unverified findings directly to `main`. Three primitives prevent pollution and write collisions:
+
+1. **Candidate inbox (`inbox/`, ignored by `.gitignore`)**: parallel agents submit proposals with `sh scripts/memory-inbox.sh propose`. Proposals carry a verification tier (`unverified`, `user-confirmed`, `verified-test`, `merged-commit`, `cross-checked`) and concrete `evidence`. `profile` and `person` proposals require `user-confirmed`. Proposals stay invisible to routine recall; `memory-ctx.sh` only prints a one-line pending count at startup.
+2. **Stateless locked merger**: any coordinator, wrap-up session, or periodic sweep runs `list` -> `inspect` (scans `main` for ID conflicts and similar `active` entries) -> `promote --commit` (or `--supersede` / `--contradict` / `drop` / `prune`).
+3. **Kernel-locked commit and index rebase self-healing (`scripts/memory-commit.sh`)**: serializes same-host writes with `.memory-lock/write.lock` (`fcntl.flock`), rebuilds `INDEX.md` + `moc/*`, and automatically resolves `DIVERGED` rebases when 100% of conflicts are inside generated index blocks without outer hand-written conflicts. Any content conflict aborts cleanly (`git rebase --abort`) for human review.
+
 ## Multi-host synchronization
 
 Run this before reading or writing:
@@ -234,7 +286,7 @@ It prints one status tag:
 
 The script never force-pushes, merges, rebases, or edits uncommitted files.
 
-For `DIVERGED`, stop and ask the user. A normal write-flow recovery may use `git pull --rebase origin main` once, but do not force-push. If a rebase conflicts, abort it and show both sides to the user.
+For `DIVERGED`, stop and ask the user. A normal write-flow recovery may run `sh scripts/memory-commit.sh --rebase-only` once (auto-healing generated-index-only conflicts and aborting cleanly on content conflicts); never force-push.
 
 ## Validation summary
 
@@ -244,7 +296,8 @@ Hard errors:
 - Invalid or duplicate ID
 - Filename not equal to ID
 - Directory/type mismatch
-- Invalid type, status, or date
+- Invalid type, status, or date (including `verified`)
+- `review_after` is neither a valid `YYYY-MM-DD` date nor `never`
 - Dangling `links`, `contradicts`, or `supersedes` target
 - Unknown project slug
 - Marker count not exactly one pair
@@ -254,6 +307,7 @@ Warnings:
 
 - Missing project/person anchor
 - `people` entry is not a `person` record
+- `repos` specified on a non-`project` record
 - Invalid `source`
 - `supersedes` target is still active
 - Missing `updated`

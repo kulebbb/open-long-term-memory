@@ -4,6 +4,8 @@ type: decision
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# verified: YYYY-MM-DD        # optional: last human review confirming still valid (do not bump updated)
+# review_after: YYYY-MM-DD    # optional: scheduled review date or `never`
 author: user
 tags: [example]
 projects: [sample-app]

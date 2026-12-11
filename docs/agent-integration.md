@@ -1,8 +1,8 @@
 # Agent integration
 
-The repository is designed to be usable from Codex, Claude, and other agents that can read local files and run shell commands.
+Open Long-Term Memory works with Codex, Claude Code, Gemini CLI, Antigravity, and always-on personal agent bots (such as Grok Bot or OpenClaw) that can read local files and run shell commands.
 
-## Automatic installation
+## 1. Automatic Skill and instruction install
 
 From the memory repository clone:
 
@@ -13,58 +13,175 @@ sh scripts/install-agent-skills.sh --agent codex
 # Claude Code
 sh scripts/install-agent-skills.sh --agent claude
 
-# Other platforms
+# Other platforms (for example Antigravity, Gemini CLI, or custom agents)
 sh scripts/install-agent-skills.sh \
   --agent generic \
   --skills-dir <skills-dir> \
   --instructions-file <agent-instructions-file>
 ```
 
-The installer symlinks both Skill directories into the platform's Skills directory and adds one managed pointer block to the global instruction file. It is idempotent, refuses to replace unrelated paths, and supports `--dry-run` and `--uninstall`.
+The installer symlinks both Skill directories (`recall-long-term-memory` and `write-long-term-memory`) into the platform's Skills directory and adds one idempotent instruction block directing the agent to:
 
-Run it once per machine and agent platform. A normal `git pull` updates the symlink targets in place, so the installer is not part of the pull workflow and no `post-merge` or `post-checkout` hook calls it. Re-run it only after changing the clone path, agent platform, Skill directory names, or installation layout.
+1. Run `sh "<clone>/scripts/memory-ctx.sh" "$PWD"` at startup if no `[MEMORY ` Hook block was injected.
+2. Run `sh "<clone>/scripts/memory-ctx.sh" query "<term>"` whenever a person, project, or topic from the 3-line radar appears in conversation.
+3. Follow `write-long-term-memory` when locking a decision or wrapping up a task — committing single-session writes with `scripts/memory-commit.sh`, and isolating parallel/unverified agent findings in `inbox/` via `scripts/memory-inbox.sh propose`.
 
-Restart the agent session after installation so the updated Skills and instructions are loaded.
+Run the installer once per machine and agent platform. Subsequent `git pull` updates reach the symlinked Skills automatically. Restart the agent session after installation.
 
-## Minimal manual integration
+## 2. SessionStart Hook configuration (recommended)
 
-Add a pointer to the agent's global or project instructions:
+Instead of asking the agent to remember to run `memory-ctx.sh` on its first turn, Hook-capable platforms can auto-inject the matched project MOC and 3-line memory radar at session startup (~200–600 tokens, zero `SKILL.md` overhead).
 
-```text
-Long-term memory:
-- Before recalling durable facts, read <clone>/skills/recall-long-term-memory/SKILL.md.
-- Before saving a durable fact, read <clone>/skills/write-long-term-memory/SKILL.md.
-- Always run `sh <clone>/scripts/memory-sync.sh` before either operation.
-- Never load the whole memory repository into the prompt.
+How `sh "<clone>/scripts/memory-ctx.sh" --hook` behaves:
+
+- **Fresh sync on new sessions**: bypasses the 15-minute cache and runs `memory-sync.sh` once (4-second timeout; falls back to local `OFFLINE` read if unreachable).
+- **Workspace detection**: reads `cwd`, `workspacePaths`, or `workspace_paths` from `stdin` JSON and matches against `project` `repos:` or `<slug>`.
+- **Protocol auto-detection**: automatically returns Claude Code / Gemini CLI JSON (`hookSpecificOutput.additionalContext`) when `hook_event_name` is present, or Antigravity JSON (`injectSteps[].systemMessage`) otherwise. You can also force a protocol with `--hook claude` or `--hook agy`.
+- **Fail-open safety**: if Python is missing or anything fails, the shell wrapper outputs `{}` and exits `0` so a memory error never blocks your agent from starting.
+- **Quotes matter**: if `<clone>` contains spaces, keep double quotes around `"<clone>/scripts/memory-ctx.sh"`.
+
+> Note: `scripts/install-agent-skills.sh` deliberately does **not** edit your external JSON settings files (`settings.json` / `hooks.json`) so it never breaks other plugins. Merge the snippet below manually or let your agent merge it safely.
+
+### Claude Code / Gemini CLI
+
+Merge into `~/.claude/settings.json` (Claude Code), `~/.gemini/settings.json` (Gemini CLI), or a plugin's `hooks/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"<clone>/scripts/memory-ctx.sh\" --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
 ```
 
-Use the actual absolute clone path for `<clone>`.
+### Antigravity
 
-## Recommended git policy
+Merge into `~/.gemini/config/hooks.json` (global) or `.agents/hooks.json` (per workspace):
 
-- Use one clone per machine.
-- Keep real memory data in a private repository.
-- Enable `git config core.hooksPath .githooks` in every clone.
-- Do not force-push.
-- Do not store generated output from a different worktree state.
+```json
+{
+  "long-term-memory": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh \"<clone>/scripts/memory-ctx.sh\" --hook",
+        "timeout": 10
+      }
+    ]
+  }
+}
+```
 
-## Agent behavior checklist
+### Platforms without a SessionStart Hook (Codex CLI, Cursor, custom runners)
 
-Before recall:
+No Hook file is required. The global instruction block installed in step 1 checks whether `[MEMORY ` already exists in context; when absent, the agent runs `sh "<clone>/scripts/memory-ctx.sh" "$PWD"` on its first shell call and gets the exact same project context and 3-line radar.
 
-1. Run the sync script.
-2. Read `INDEX.md`.
-3. Open the smallest relevant MOC.
-4. Read frontmatter and first paragraph before full bodies.
-5. Report IDs, paths, freshness, and conflicts.
+### Verifying your Hook locally (no host restart needed)
 
-Before write:
+Simulate the host JSON payload on `stdin` from any terminal:
 
-1. Run the sync script.
-2. Decide `profile` versus `decision`.
-3. Check whether a fact already exists.
-4. Confirm sensitive writes.
-5. Write one fact per file.
-6. Regenerate the index.
-7. Suggest neighbours once.
-8. Commit and push with a focused message.
+```bash
+# Test Claude Code / Gemini CLI output
+printf '{"hook_event_name":"SessionStart","cwd":"/path/to/your-project"}\n' \
+  | sh "<clone>/scripts/memory-ctx.sh" --hook
+
+# Test Antigravity output
+printf '{"workspacePaths":["/path/to/your-project"]}\n' \
+  | sh "<clone>/scripts/memory-ctx.sh" --hook
+```
+
+You should see a single JSON line containing `[MEMORY OK ... · Hook auto-inject]`, your matched project block (if registered), and the 3-line radar.
+
+## 3. Periodic stale-memory audit with a Personal Agent (Grok Bot, OpenClaw, etc.)
+
+IDE and coding agents stay focused on whichever repository you currently have open, so old `open-loops`, temporary/paused decisions, and superseded links from other projects silently pile up as `active`.
+
+An always-on personal assistant bot with scheduled routines / cron / heartbeat and local shell access — such as **Grok Bot**, **OpenClaw**, or a custom Telegram/Slack/Feishu assistant — is the ideal place to run periodic memory hygiene.
+
+### Recommended operating rules
+
+1. **Cadence**: run **monthly** (for example, the first Monday of each month at 09:00) or **bi-weekly**. Avoid daily pings.
+2. **Cap batch size**: always pass `--limit 5` so each review fits on one phone screen.
+3. **Silent when clean**: if `--stale` reports zero hits (and `inbox/` has no pending proposals), skip messaging the user.
+4. **Never auto-archive**: the audit command is strictly read-only. The bot proposes an action per item and writes back **only after the user replies**.
+5. **Preserve business timestamps**: when the user confirms a memory is still valid, update `verified: YYYY-MM-DD` and **do not bump `updated`**.
+
+### Step A — Schedule trigger
+
+Configure a recurring job in your personal agent tool (for example, in Grok Bot / OpenClaw cron/routines):
+
+- **Schedule**: `0 9 1-7 * 1` (or "First Monday of every month at 09:00 local time"; verify whether your scheduler uses AND or OR for day-of-month + day-of-week — if standard cron OR semantics apply, run weekly on Monday `0 9 * * 1` and gate on `day <= 7` in the prompt or wrapper).
+- **Working directory / access**: local clone `<clone>` with Git push access only if you explicitly authorize the bot to push.
+
+### Step B — Copyable routine prompt for your Personal Agent
+
+```text
+Run my monthly long-term memory stale check in "<clone>":
+
+1. Execute:
+   sh "<clone>/scripts/memory-ctx.sh" stale --limit 5 --sync
+   sh "<clone>/scripts/memory-inbox.sh" list
+2. If stale returns "No stale memories need review" AND inbox has no pending proposals, stop silently and do not message me.
+3. For each stale hit (at most 5), read the file if needed and present one concise message listing:
+   - Number, ID, type, idle days, and 1-sentence summary
+   - One recommended action with a 1-sentence reason:
+     * [Archive] completed or obsolete -> set status: archived
+     * [Keep & Verify] still true -> refresh verified: YYYY-MM-DD (do NOT change updated)
+     * [Exempt / Snooze] set review_after: never or review_after: YYYY-MM-DD
+4. If local inbox/ has pending proposals, add a 1-line summary at the bottom (count + whether any are ready or orphaned).
+5. Ask me to confirm in one reply (e.g. "apply all", or "1 keep, 2 archive, 3 never").
+6. NEVER modify, archive, or commit any memory file until I explicitly confirm.
+7. After I confirm, apply the edits per "<clone>/skills/write-long-term-memory/SKILL.md" and commit with:
+   sh "<clone>/scripts/memory-commit.sh" -m "memory(hygiene): monthly stale review" <changed-files...>
+```
+
+### Step C — Fallback without a personal agent scheduler (`crontab` / `launchd`)
+
+If you do not run an always-on bot, run a read-only local job that writes a report or sends a desktop notification only when hits exist:
+
+```bash
+# Example: every Monday at 09:00 on days 1-7 (first Monday of the month)
+0 9 * * 1 [ "$(date +\%d)" -le 7 ] && sh "<clone>/scripts/memory-ctx.sh" stale --limit 5 --sync > /tmp/memory-stale-report.txt
+```
+
+Then ask your coding agent in your next session: *"Review `/tmp/memory-stale-report.txt` and propose actions for each item."*
+
+## 4. Multi-agent parallel isolation (`inbox/` + locked commits)
+
+When running multiple agents in parallel (subagents, Git worktrees, or concurrent IDE windows):
+
+- **Parallel workers** read `main` via `memory-ctx.sh` and submit unverified findings to `inbox/` via `sh scripts/memory-inbox.sh propose ...`. They never edit `main` directly.
+- **Any merger session** (coordinator, wrap-up window, or periodic sweep) runs:
+
+  ```bash
+  sh scripts/memory-inbox.sh list
+  sh scripts/memory-inbox.sh inspect <proposal_id>
+  sh scripts/memory-inbox.sh promote <proposal_id> --commit -m "memory(decision): ..."
+  ```
+
+- **Single-session direct writes** commit via `sh scripts/memory-commit.sh -m "<message>" <files...>` so same-host writes serialize cleanly under `.memory-lock/write.lock` and generated-index rebase conflicts self-heal automatically.
+
+## 5. Minimal manual fallback (no installer)
+
+If your platform cannot run `install-agent-skills.sh`, add this block to its global instructions (replacing `<clone>` with the actual absolute path):
+
+```text
+Long-term memory (clone: "<clone>"):
+- Startup: if no `[MEMORY ` block was injected by a Hook, run `sh "<clone>/scripts/memory-ctx.sh" "$PWD"`.
+- Mid-chat lookup: run `sh "<clone>/scripts/memory-ctx.sh" query "<term>"` when radar entities or topics come up.
+- Recall skill (deep tracing): "<clone>/skills/recall-long-term-memory/SKILL.md".
+- Write skill (decisions / wrap-up / multi-agent inbox): "<clone>/skills/write-long-term-memory/SKILL.md".
+- Never load the whole memory repository into context.
+```
