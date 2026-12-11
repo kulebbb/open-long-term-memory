@@ -13,9 +13,10 @@ The core rule is simple: **one fact per file**. YAML frontmatter is the source o
 - **Human-readable**: every memory is a normal Markdown file.
 - **Progressive disclosure**: agents start from small indexes instead of loading the whole repository into context.
 - **Auditable**: Git records who changed which fact and when.
-- **Agent-friendly**: bundled Skills define when and how to recall or write memory.
-- **Multi-host aware**: a fast-forward-only sync script makes stale clones visible.
-- **Zero runtime dependencies**: the indexer uses only the Python standard library; sync uses POSIX `sh`.
+- **Agent-friendly**: one-step CLI (`scripts/memory-ctx.sh`), SessionStart Hook auto-injection, and bundled Skills for recall and write.
+- **Multi-host & multi-agent safe**: fast-forward sync, `.gitignore`d candidate `inbox/` isolation for parallel agents, and kernel-locked commits with generated-index rebase self-healing.
+- **Stale memory hygiene**: read-only 5-tier `--stale` audit (never auto-forgets), ready for monthly review by a personal agent (such as Grok Bot or OpenClaw).
+- **Zero runtime dependencies**: Python 3.9+ standard library and POSIX `sh`.
 - **Obsidian-compatible**: file names equal memory IDs, so `[[id]]` links become graph edges.
 
 ## How it works
@@ -24,11 +25,11 @@ Recall follows three levels:
 
 | Level | Read this | Purpose |
 |-------|-----------|---------|
-| L0 | `INDEX.md` and the smallest relevant `moc/*.md` | Fast navigation and summaries |
-| L1 | A candidate file's frontmatter and first paragraph | Decide whether it applies |
-| L2 | The full body of one to three clearly relevant files | Load only the evidence needed |
+| L0 | `sh scripts/memory-ctx.sh "$PWD"` (or `SessionStart` Hook) -> project MOC + 3-line `moc/radar.md` | One-step startup context (~200–600 tokens) |
+| L1 | `sh scripts/memory-ctx.sh query <term>` candidate summaries / frontmatter | Decide whether a radar topic or entity applies |
+| L2 | Auto-expanded 1–3 matching files with `supersedes` / `contradicts` / `links` | Load only the evidence needed |
 
-Agents should never dump the entire memory repository into a prompt.
+Agents should never dump the entire memory repository into a prompt. When running multiple agents in parallel, workers write unverified findings into `.gitignore`d `inbox/` via `scripts/memory-inbox.sh propose` instead of editing `main` directly.
 
 ## Quick start
 
@@ -83,8 +84,9 @@ Then complete the setup end to end:
    sh "<absolute-clone-path>/scripts/install-agent-skills.sh" --agent generic --skills-dir <skills-dir> --instructions-file <agent-instructions-file>
 
    The installer creates symlinks to this clone and maintains an idempotent instruction block. If it refuses because a path already exists, stop and ask me instead of overwriting it.
-7. If the repository is public, warn me that generated indexes can expose personal data, and help me move the real memory store to a private repository before writing any personal fact.
-8. Finish by reporting the repository URL, local path, branch and commit, test and sync results, whether the hook and skills are enabled, and ask me for one recall test.
+7. If the host supports SessionStart Hooks (Claude Code, Gemini CLI, or Antigravity), inspect its existing settings/hooks JSON file and ask me before merging the `SessionStart` Hook snippet from docs/agent-integration.md (`sh "<absolute-clone-path>/scripts/memory-ctx.sh" --hook`). Verify it with a stdin test payload without breaking existing config.
+8. If the repository is public, warn me that generated indexes can expose personal data, and help me move the real memory store to a private repository before writing any personal fact.
+9. Finish by reporting the repository URL, local path, branch and commit, test and sync results, whether the pre-commit hook, SessionStart Hook, and skills are enabled, and ask me for one recall test.
 
 Never print secrets, never force-push, and never invent a repository URL.
 ```
@@ -117,15 +119,36 @@ The default installation creates symlinks, so updates from `git pull` reach both
 
 Run the installer once per machine and agent platform. Subsequent `git pull` operations do not need to run it again because the symlinks and instruction paths continue to point at the updated clone. Re-run it only when the clone path, agent platform, Skill directory names, or installation layout changes. No `post-merge` or `post-checkout` hook invokes the installer automatically.
 
+### SessionStart Hook (optional, recommended)
+
+For Hook-capable agents, auto-inject project memory and the 3-line radar at session startup with `sh "<clone>/scripts/memory-ctx.sh" --hook` (fresh sync on new sessions, auto-detects Claude Code / Gemini CLI vs Antigravity JSON, fails open with `{}`):
+
+- **Claude Code / Gemini CLI** (`~/.claude/settings.json` or `~/.gemini/settings.json`): add a `hooks.SessionStart` command entry running `sh "<clone>/scripts/memory-ctx.sh" --hook`.
+- **Antigravity** (`~/.gemini/config/hooks.json` or `.agents/hooks.json`): add a `SessionStart` command entry running `sh "<clone>/scripts/memory-ctx.sh" --hook`.
+- **Other agents (Codex CLI, Cursor, etc.)**: no Hook needed; the installed global instruction block falls back to running `sh "<clone>/scripts/memory-ctx.sh" "$PWD"` whenever `[MEMORY ` is not yet in context.
+
+Full copyable JSON snippets and local `stdin` verification commands: [Agent integration](docs/agent-integration.md#2-sessionstart-hook-configuration-recommended).
+
+### Periodic stale-memory check with a Personal Agent (Grok Bot, OpenClaw, etc.)
+
+Coding agents only see the repo you currently have open. To prevent old `open-loops`, paused decisions, and superseded links from sitting `active` forever without auto-forgetting anything, wire a **monthly read-only audit** into an always-on personal assistant bot (such as **Grok Bot** or **OpenClaw**):
+
+1. Schedule a monthly check (e.g. first Monday at 09:00) running `sh "<clone>/scripts/memory-ctx.sh" stale --limit 5 --sync` (plus optional `sh "<clone>/scripts/memory-inbox.sh" list`).
+2. Stay silent if there are zero hits; otherwise send one concise message with up to 5 items and a recommended action per item (`Archive` / `Keep & refresh verified` / `Exempt with review_after: never`).
+3. Wait for one human confirmation reply before editing any file or committing via `scripts/memory-commit.sh`.
+
+Copyable routine prompt template and local `crontab` fallback: [Agent integration](docs/agent-integration.md#3-periodic-stale-memory-audit-with-a-personal-agent-grok-bot-openclaw-etc).
+
 ### Manual fallback
 
 If your platform cannot use the installer, add a pointer to the agent's global instructions using the actual local clone path:
 
 ```text
-Long-term memory:
-- Read <clone>/skills/recall-long-term-memory/SKILL.md before recalling durable facts.
-- Read <clone>/skills/write-long-term-memory/SKILL.md before saving one.
-- Before either operation, run `sh <clone>/scripts/memory-sync.sh`.
+Long-term memory (clone: "<clone>"):
+- Startup: if no `[MEMORY ` block was injected by a Hook, run `sh "<clone>/scripts/memory-ctx.sh" "$PWD"`.
+- Mid-chat lookup: run `sh "<clone>/scripts/memory-ctx.sh" query "<term>"` when radar items come up.
+- Recall skill: <clone>/skills/recall-long-term-memory/SKILL.md.
+- Write skill: <clone>/skills/write-long-term-memory/SKILL.md.
 ```
 
 The manual pointer has the same single-source-of-truth benefit; most users should prefer the installer because it also registers the Skill directories.
@@ -135,23 +158,32 @@ More detail: [Agent integration](docs/agent-integration.md).
 ## Daily commands
 
 ```bash
-# Rebuild INDEX.md and moc/*.md
+# One-step startup context (project MOC + 3-line memory radar)
+sh scripts/memory-ctx.sh "$PWD"
+
+# Progressive keyword lookup (add --all for superseded/archived history)
+sh scripts/memory-ctx.sh query <term...>
+
+# Read-only stale memory audit (top 5 items for periodic review)
+sh scripts/memory-ctx.sh stale --limit 5
+
+# Locked atomic commit (rebuilds index & self-heals generated-index rebase conflicts)
+sh scripts/memory-commit.sh -m "memory(decision): ..." <memory-files...>
+
+# Multi-agent candidate inbox (propose / list / inspect / promote / drop / prune)
+sh scripts/memory-inbox.sh list
+sh scripts/memory-inbox.sh inspect <proposal_id>
+
+# Rebuild or validate INDEX.md and moc/*.md (including moc/radar.md)
 python3 scripts/build_memory_index.py
-
-# Validate without writing
 python3 scripts/build_memory_index.py --check
-
-# Treat missing project/person anchors as errors
-python3 scripts/build_memory_index.py --strict
-
-# Suggest up to five possible neighbours for a new memory
 python3 scripts/build_memory_index.py --suggest-links <id>
 
 # Check whether this clone is current
 sh scripts/memory-sync.sh
 
-# Run all tests
-python3 -m unittest discover -s tests -v
+# Run all tests and syntax checks
+make check
 ```
 
 The `pre-commit` hook rebuilds generated files whenever memory changes are committed. GitHub Actions repeats the checks so bypassed hooks cannot silently publish a stale index.
@@ -166,9 +198,10 @@ The `pre-commit` hook rebuilds generated files whenever memory changes are commi
 | `decisions/` | Dated decisions, ADR-lite |
 | `journal/` | Time-bound notes that may later be archived |
 | `open-loops/` | Unfinished work with explicit close conditions |
-| `moc/` | Generated maps of content |
+| `moc/` | Generated maps of content (including `moc/radar.md` and `moc/project-<slug>.md`) |
 | `skills/` | Agent workflows for recall and write |
-| `scripts/` | Index generation, multi-host synchronization, and Agent Skill installation |
+| `scripts/` | Indexer, multi-host sync, `memory-ctx`, multi-agent `memory-inbox`, locked `memory-commit`, and Skill installer |
+| `inbox/` | Local `.gitignore`d candidate proposal pool for parallel agents (created on demand) |
 | `templates/` | Copyable frontmatter templates |
 | `tests/` | Standard-library test suite |
 | `INDEX.md` | Generated top-level index |

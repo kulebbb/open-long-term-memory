@@ -8,6 +8,7 @@ author: user
 tags: [example]
 projects: [example]
 people: []
+repos: [] # optional: owner/repo or path suffix for scripts/memory-ctx.sh auto-matching
 links: []
 contradicts: []
 supersedes: null

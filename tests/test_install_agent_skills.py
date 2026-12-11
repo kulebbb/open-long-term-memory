@@ -61,6 +61,9 @@ class InstallAgentSkillsTestCase(unittest.TestCase):
         self.assertEqual(text.count(BEGIN_MARK), 1)
         self.assertEqual(text.count(END_MARK), 1)
         self.assertIn(str(self.repo.resolve()), text)
+        self.assertIn("scripts/memory-ctx.sh", text)
+        self.assertIn("scripts/memory-commit.sh", text)
+        self.assertIn("scripts/memory-inbox.sh", text)
 
         second = self.run_installer("--agent", "codex")
         self.assertEqual(second.returncode, 0, second.stderr)

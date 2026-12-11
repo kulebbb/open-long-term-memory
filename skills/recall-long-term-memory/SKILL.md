@@ -1,104 +1,76 @@
 ---
 name: recall-long-term-memory
 description: >-
-  Use when the user asks to recall a preference, person, project, decision, or
-  prior context, or when a task needs durable facts from this Markdown memory
-  repository. Search progressively and never paste the whole repository into
-  context.
+  Use when a task touches a project, person, past decision, open loop, or topic
+  in the Markdown long-term memory repo, or when tracing historical/conflicting
+  records. Prefer scripts/memory-ctx.sh for one-step startup context and keyword
+  queries; never dump the whole repository into context.
 ---
 
 # Recall long-term memory
 
-This repository stores durable facts as Markdown files, one fact per file. Never load the entire tree "just in case".
+This repository stores durable facts as Markdown files, one fact per file. Never bulk-load the entire tree "just in case".
 
-## When to use
+## Fast path (`scripts/memory-ctx.sh`)
 
-Use this skill when:
-
-- The user asks what they decided, prefer, or said before.
-- The task depends on a person, project, standing rule, or past decision that is not already in context.
-- Two sources may conflict and you need dated evidence.
-
-Do not use it for one-off steps that require no durable history.
-
-## Repository location
-
-Use the configured memory repository clone. If the path is unknown, ask once. The root normally contains:
-
-- `INDEX.md`
-- `moc/`
-- `profile/`
-- `people/`
-- `projects/`
-- `decisions/`
-- `journal/`
-- `open-loops/`
-- `SCHEMA.md`
-
-## Sync before trusting the clone
-
-From the repository root, run once per recall:
+For routine startup and mid-conversation lookups, run the lightweight CLI directly instead of manually walking `INDEX.md`:
 
 ```bash
-sh scripts/memory-sync.sh
+# 1. One-step startup context (skip if a SessionStart Hook already injected [MEMORY ... · Hook auto-inject])
+sh "<clone>/scripts/memory-ctx.sh" "$PWD"
+
+# 2. Mid-chat lookup when a radar entity or topic comes up
+sh "<clone>/scripts/memory-ctx.sh" query <term-or-exact-id...>
+
+# 3. Include superseded / archived history when tracing past decisions
+sh "<clone>/scripts/memory-ctx.sh" query <term...> --all
+
+# 4. Read-only stale memory audit (add --limit 5 for periodic reviews)
+sh "<clone>/scripts/memory-ctx.sh" stale [--limit 5]
 ```
 
-| Tag | Action |
-|-----|--------|
-| `OK` / `SYNCED` | Continue |
-| `STALE` | Continue, but disclose that the clone may be behind |
-| `OFFLINE` | Continue with local data, and disclose that the remote was not checked |
-| `AHEAD` | Continue using local data, and mention unpushed commits |
-| `DIVERGED` | Stop and ask the user; do not choose a side or rebase automatically |
-| `SKIP` | Continue as a local copy and disclose that it is not a synced `main` clone |
+`memory-ctx.sh` throttles `memory-sync.sh` (15-minute clean cache, 60-second offline cache; Hook mode always syncs fresh; pass `--sync` to force), matches `$PWD` or `git remote` against `project` `repos` / `<slug>`, prints `moc/project-<slug>.md` plus the 3-line `moc/radar.md`, and expands 1–3 `query` hits with their declared relations. Candidate proposals in `inbox/` are intentionally excluded from routine recall until promoted to prevent multi-agent trial-and-error pollution (startup output only shows a 1-line pending count when `inbox/` is non-empty).
 
-The script only fast-forwards. It does not merge, rebase, or modify uncommitted files.
+## When to run deep manual recall
 
-## Progressive disclosure
+Use the manual L0 -> L1 -> L2 workflow below when:
 
-### L0: navigation
+- Two sources conflict and you need full dated evidence chains across multiple files.
+- `query` returned more than 3 L1 candidates and you need targeted `rg` filtering across `decisions/`, `open-loops/`, or `journal/`.
+- You are auditing `moc/unfiled.md` or historical `superseded` chains.
 
-Read only:
+## Sync status tags
 
-1. `INDEX.md`.
-2. The smallest relevant `moc/*.md`.
+`memory-ctx.sh` and `sh scripts/memory-sync.sh` print one status tag:
 
-For a known project, read `moc/project-<slug>.md` first. It already aggregates project facts, decisions, open loops, journal notes, and related people.
+| Tag | Meaning | Action |
+|-----|---------|--------|
+| `OK main@<sha>` | Clone is current | Continue |
+| `SYNCED main@<sha>` | Fast-forwarded N commit(s) | Continue |
+| `STALE main@<sha>` | Behind, but local changes prevented a pull | Continue, and disclose that the clone may be behind |
+| `OFFLINE main@<sha>` | Remote unavailable | Continue with local data, and disclose that the remote was not checked |
+| `AHEAD main@<sha>` | Local has unpushed commits | Continue using local data, and mention unpushed commits |
+| `DIVERGED` | Both sides advanced | Stop and ask the user; do not choose a side or overwrite blindly |
+| `SKIP` | Not on `main`, no remote, or not a Git repo | Continue as a local copy and disclose that it is not synced |
 
-Use the per-type MOCs only when the topic is not project-shaped:
+## Manual progressive disclosure (L0 -> L1 -> L2)
 
-- `moc/decisions.md`
-- `moc/open-loops.md`
-- `moc/people.md`
-- `moc/unfiled.md`
-
-### L1: candidate screening
-
-For candidate files, read frontmatter plus the title and first paragraph. Prefer `status: active`. Skip `superseded` and `archived` unless history is requested.
-
-Use `projects`, `people`, `links`, `contradicts`, and `supersedes` to judge relevance before opening the full body.
-
-### L2: evidence
-
-Read the complete body only for the one to three clearest records. If more may apply, list their titles and ask the user which to expand.
+1. **L0**: Read `INDEX.md` and the smallest relevant `moc/*.md` (`moc/project-<slug>.md` first for known projects; otherwise `moc/standing-rules.md`, `moc/people.md`, `moc/decisions.md`, `moc/open-loops.md`, `moc/radar.md`, or `moc/unfiled.md`).
+2. **L1**: For candidate files, read frontmatter plus the title and first paragraph. Prefer `status: active`. Skip `superseded` and `archived` unless history is requested.
+3. **L2**: Read the full body only for the 1–3 clearest records. If more may apply, list titles and ask which to expand.
 
 Never bulk-read a whole content directory.
 
-## Search order
-
-1. Match `recall_hint`, file name, title, project slug, person ID, and tags with `rg`.
-2. Prefer exact slugs or IDs when known.
-3. If nothing solid matches, say that no durable memory was found. Do not invent a fact.
-
 ## Reporting results
 
-- State the recalled fact briefly and include its path or ID.
-- If sync was not clean, include the revision basis, such as `main@<sha>`, plus the relevant freshness warning.
+- State the recalled fact briefly and include its ID or path.
+- If sync was not clean, include the revision basis (`main@<sha>`) and freshness warning.
 - Mention `author` when source trust matters.
 - Follow declared `supersedes`, `contradicts`, and `links` relations and report the chain.
 - If active records conflict without a declared relation, prefer the newer `updated` or `created` value and disclose the conflict.
 - Never reproduce a secret if one appears. Warn the user and avoid repeating the value.
+- If nothing solid matches, say that no durable memory was found. Do not invent a fact.
 
 ## Out of scope
 
-Writing or editing memory belongs to the `write-long-term-memory` skill.
+Writing, updating, archiving, or consolidating `inbox/` proposals belongs to the `write-long-term-memory` skill.

@@ -182,10 +182,10 @@ clean_instructions() {
 instruction_block() {
   cat <<EOF
 $BEGIN_MARK
-Long-term memory:
-- Before recalling durable facts, read "$REPO_ROOT/skills/recall-long-term-memory/SKILL.md".
-- Before saving a durable fact, read "$REPO_ROOT/skills/write-long-term-memory/SKILL.md".
-- Before either operation, run "sh $REPO_ROOT/scripts/memory-sync.sh".
+Long-term memory (clone: "$REPO_ROOT"):
+- Startup: if no \`[MEMORY \` Hook block was injected, run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" "\$PWD"\` on your first command to load the active project MOC and 3-line memory radar.
+- Mid-chat lookup: when the conversation mentions a person, project, or topic from the radar, run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" query "<term>"\`. For deep conflict tracing, read "$REPO_ROOT/skills/recall-long-term-memory/SKILL.md".
+- Writing & wrap-up: when locking a decision or wrapping up a task, read "$REPO_ROOT/skills/write-long-term-memory/SKILL.md". Commit single-session writes with \`sh "$REPO_ROOT/scripts/memory-commit.sh"\`; isolate parallel/unverified agent findings in \`inbox/\` via \`sh "$REPO_ROOT/scripts/memory-inbox.sh" propose\`.
 $END_MARK
 EOF
 }

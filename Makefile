@@ -16,6 +16,9 @@ check:
 	python3 scripts/build_memory_index.py --check
 	sh -n scripts/memory-sync.sh
 	sh -n scripts/install-agent-skills.sh
+	sh -n scripts/memory-ctx.sh
+	sh -n scripts/memory-commit.sh
+	sh -n scripts/memory-inbox.sh
 
 install-skills:
 	sh scripts/install-agent-skills.sh --agent "$(AGENT)"
