@@ -4,6 +4,7 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Relicensed the project from the MIT License to the Apache License 2.0.
 - Added one-step startup context, progressive keyword query, 3-line memory radar (`moc/radar.md`), and SessionStart Hook adapter (`scripts/memory-ctx.sh`, `scripts/memory_ctx.py`) with `project` `repos:` auto-matching.
 - Added read-only 5-tier stale memory audit (`--stale`, `scripts/memory-ctx.sh stale`), optional `verified` / `review_after` frontmatter fields, and Personal Agent (Grok Bot / OpenClaw) periodic review guidance.
 - Added multi-agent candidate memory isolation (`inbox/`, `scripts/memory-inbox.sh`, `scripts/memory_inbox.py`) and POSIX kernel-locked commits with generated-index rebase self-healing (`scripts/memory-commit.sh`, `scripts/memory_commit.py`).

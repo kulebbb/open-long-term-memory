@@ -28,4 +28,4 @@ Create a focused pull request into `main`. Describe the behavior change, the rea
 
 `main` is protected: the PR needs code-owner approval, resolved conversations, and passing `verify` and `CodeQL` checks. For the repository owner's own PRs, the owner may bypass the review requirement, but required checks still apply. External contributors cannot push directly, force-push, or delete the branch.
 
-By contributing, you agree that your contribution is licensed under the repository's MIT License.
+By contributing, you agree that your contribution is licensed under the repository's Apache License 2.0.

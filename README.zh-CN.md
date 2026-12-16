@@ -262,4 +262,4 @@ sh scripts/memory-sync.sh
 
 ## 许可证
 
-MIT，见 [LICENSE](LICENSE)。
+采用 Apache License 2.0，见 [LICENSE](LICENSE)。
