@@ -2,9 +2,9 @@
 
 [English](README.md) | 简体中文
 
-面向 AI Agent 的 Markdown 原生长期记忆框架。
+**面向 AI Agent 的长期记忆 —— 可读、可迁移，用纯 Markdown 保存。**
 
-本项目提供一套轻量、可审计的长期记忆方案：将持久事实保存为普通 Markdown 文件。它适合希望记忆可被任何编辑器读取、可通过 Git 追踪、可在多台机器间同步，同时不想引入数据库或向量库的人和 Agent。
+不用数据库，不用向量库，零运行时依赖。Open Long-Term Memory 是一套轻量、可审计的框架：持久事实可在任何编辑器中阅读、用 Git 追踪，并在多台机器间同步。它适用于 Codex、Claude Code，以及其他能读写文件或运行 shell 命令的 Agent；内置一段可直接交给 Agent 的安装提示词。
 
 核心规则很简单：**一个事实一个文件**。YAML frontmatter 是唯一真相，索引和内容地图（MOC）都是由脚本生成的投影。
 

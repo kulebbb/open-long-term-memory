@@ -2,9 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Markdown-native long-term memory for AI agents.
+**Long-term memory for AI agents — readable, portable, and stored as plain Markdown.**
 
-This project is a small, auditable framework for storing durable facts as plain Markdown files. It is designed for people and agents who want memory that is readable in any editor, versioned with Git, and usable from multiple machines without building a database or vector store.
+No database, no vector store, no runtime dependencies. Open Long-Term Memory is a small, auditable framework for durable facts that you can read in any editor, version with Git, and sync across machines. Set it up with one prompt for Codex, Claude Code, or other agents that can read files or run shell commands.
 
 The core rule is simple: **one fact per file**. YAML frontmatter is the source of truth; indexes and maps of content are generated projections.
 
