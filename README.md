@@ -258,4 +258,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions must use synthetic example
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
