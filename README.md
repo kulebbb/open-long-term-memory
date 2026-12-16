@@ -8,6 +8,21 @@ This project is a small, auditable framework for storing durable facts as plain 
 
 The core rule is simple: **one fact per file**. YAML frontmatter is the source of truth; indexes and maps of content are generated projections.
 
+## Evaluation
+
+On the full LongMemEval-S benchmark (500 questions), a third-party reproducible evaluation scored **87.2% (436/500)** overall accuracy.
+
+| Question type | Questions | Correct | Accuracy |
+|---|---:|---:|---:|
+| single-session-user | 70 | 68 | 97.14% |
+| single-session-preference | 30 | 30 | 100% |
+| single-session-assistant | 56 | 43 | 76.79% |
+| multi-session | 133 | 105 | 78.95% |
+| temporal-reasoning | 133 | 117 | 87.97% |
+| knowledge-update | 78 | 73 | 93.59% |
+
+The evaluation is third-party and reproducible (pi + open-long-term-memory + DeepSeek V4.1 Flash, judged by GLM-5.4). It is not an official leaderboard, and the score reflects the full evaluated setup rather than the framework alone. See the [evaluation repository](https://github.com/kulebbb/open-long-term-memory-eval) for methodology, results, and limitations.
+
 ## Why this exists
 
 - **Human-readable**: every memory is a normal Markdown file.
