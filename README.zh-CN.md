@@ -8,6 +8,21 @@
 
 核心规则很简单：**一个事实一个文件**。YAML frontmatter 是唯一真相，索引和内容地图（MOC）都是由脚本生成的投影。
 
+## 评测
+
+在 LongMemEval-S 全量 500 题上，第三方可复现评测的总准确率为 **87.2%（436/500）**。
+
+| 题型 | 题数 | 答对 | 准确率 |
+|---|---:|---:|---:|
+| single-session-user | 70 | 68 | 97.14% |
+| single-session-preference | 30 | 30 | 100% |
+| single-session-assistant | 56 | 43 | 76.79% |
+| multi-session | 133 | 105 | 78.95% |
+| temporal-reasoning | 133 | 117 | 87.97% |
+| knowledge-update | 78 | 73 | 93.59% |
+
+这是第三方可复现评测（pi + open-long-term-memory + DeepSeek V4.1 Flash，GLM-5.4 判分）；不是官方榜单，得分反映的是整套评测配置，而非框架单独的效果。评测方法、结果和限制见[评测仓库](https://github.com/kulebbb/open-long-term-memory-eval)。
+
 ## 设计目标
 
 - **人类可读**：每条记忆都是普通 Markdown 文件。
