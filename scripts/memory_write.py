@@ -7,6 +7,7 @@ standard-library CLI while preserving strict schema, secret, and lock safety.
 
 Usage:
   python3 scripts/memory_write.py upsert --id <id> --type <type> --author <name> ...
+  python3 scripts/memory_write.py batch [--input-file <path|->] [--commit -m "<msg>"]
   python3 scripts/memory_write.py archive <id> [--note "<reason>"] [--commit -m "<msg>"]
   python3 scripts/memory_write.py verify <id> [--date YYYY-MM-DD] [--review-after DATE|never|clear] [--commit -m "<msg>"]
   python3 scripts/memory_write.py session --slug <slug> --author <name> [--date YYYY-MM-DD] ...
@@ -322,6 +323,123 @@ def _merge_unique(existing: list[str], added: list[str]) -> list[str]:
     return merged
 
 
+def _missing_ancestors(target_dir: Path) -> list[Path]:
+    """Return missing parent directories under ROOT in top-down creation order."""
+    root_res = ROOT.resolve()
+    missing: list[Path] = []
+    cur = target_dir
+    while cur != root_res and cur.is_relative_to(root_res) and not cur.exists():
+        missing.append(cur)
+        cur = cur.parent
+    missing.reverse()
+    return missing
+
+
+def _record_backup(backups_map: dict[Path, str | None], path: Path) -> None:
+    """Capture original pre-operation content only on the first touch of `path`."""
+    if path not in backups_map:
+        backups_map[path] = path.read_text(encoding="utf-8") if path.exists() else None
+
+
+def _parse_json_str_list(raw: object, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return split_csv_args([raw])
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for idx, elem in enumerate(raw):
+            if not isinstance(elem, str):
+                raise ValueError(f"`{field}[{idx}]` must be a string")
+            parts.append(elem)
+        return split_csv_args(parts)
+    raise ValueError(f"`{field}` must be a list of strings or a comma-separated string")
+
+
+def _parse_json_str(obj: dict[str, object], key: str, *, default: str = "") -> str:
+    if key not in obj or obj[key] is None:
+        return default
+    val = obj[key]
+    if not isinstance(val, str):
+        raise ValueError(f"`{key}` must be a string")
+    cleaned = val.strip()
+    return cleaned if cleaned else default
+
+
+def _reject_unknown_keys(obj: dict[str, object], allowed: set[str], label: str) -> None:
+    unknown = sorted(set(obj.keys()) - allowed)
+    if unknown:
+        raise ValueError(
+            f"{label}: unknown key(s): {', '.join(unknown)} "
+            "(use snake_case JSON keys; check `memory-write.sh batch` schema)"
+        )
+
+
+BATCH_TOP_KEYS = {
+    "author",
+    "date",
+    "writes",
+    "session",
+    "commit",
+    "message",
+    "push",
+    "all_memory",
+    "no_index",
+    "no_dup_check",
+}
+BATCH_UPSERT_KEYS = {
+    "op",
+    "id",
+    "type",
+    "author",
+    "created",
+    "updated",
+    "occurred",
+    "verified",
+    "review_after",
+    "projects",
+    "people",
+    "tags",
+    "repos",
+    "links",
+    "contradicts",
+    "supersedes",
+    "title",
+    "body",
+    "append_update",
+    "update",
+    "pin",
+    "recall_hint",
+    "source",
+    "session_note",
+    "session_slug",
+    "session_date",
+}
+BATCH_ARCHIVE_KEYS = {"op", "id", "date", "note"}
+BATCH_VERIFY_KEYS = {"op", "id", "date", "review_after"}
+BATCH_SESSION_KEYS = {
+    "op",
+    "slug",
+    "author",
+    "date",
+    "title",
+    "body",
+    "projects",
+    "tags",
+    "recall_hint",
+    "append",
+}
+
+
+def _parse_json_bool(obj: dict[str, object], key: str, *, default: bool | None = None) -> bool | None:
+    if key not in obj or obj[key] is None:
+        return default
+    val = obj[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"`{key}` must be a boolean")
+    return val
+
+
 def _rollback_files_and_index(
     backups: list[tuple[Path, str | None]],
     created_dirs: list[Path],
@@ -499,6 +617,124 @@ def _validate_author(raw_author: str) -> str:
     return author
 
 
+def _build_upsert_markdown(
+    *,
+    target_id: str,
+    mtype: str,
+    author: str,
+    title: str,
+    body_in: str,
+    append_update: str,
+    existing_text: str | None,
+    eff_created: str,
+    eff_updated: str,
+    occurred_arg: str,
+    verified_arg: str,
+    review_after_arg: str,
+    pin_setting: bool | None,
+    projects: list[str],
+    people: list[str],
+    tags: list[str],
+    repos: list[str],
+    links: list[str],
+    contradicts: list[str],
+    supersedes: str,
+    recall_hint: str,
+    source: str,
+) -> tuple[str, dict[str, object], str]:
+    """Render an upsert markdown file, preserving metadata on update and enforcing secret hygiene."""
+    if existing_text is not None:
+        old_fm, old_body = bmi.parse_frontmatter(existing_text)
+        preserved_created = str(old_fm.get("created") or "").strip()
+        preserved_verified = str(old_fm.get("verified") or "").strip()
+        preserved_occurred = str(old_fm.get("occurred") or "").strip()
+        preserved_review = str(old_fm.get("review_after") or "").strip()
+        preserved_pin = str(old_fm.get("pin") or "").strip().lower() == "true"
+        raw_confirm = old_fm.get("confirm_required")
+        if raw_confirm is not None and str(raw_confirm).strip().lower() in {"true", "false"}:
+            confirm_val: bool | None = str(raw_confirm).strip().lower() == "true"
+        else:
+            confirm_val = True if mtype in {"profile", "person"} else None
+
+        eff_created = preserved_created or eff_created
+        verified_val = verified_arg or preserved_verified
+        occurred_val = occurred_arg or preserved_occurred
+        review_val = review_after_arg or preserved_review
+        pin_val = preserved_pin if pin_setting is None else pin_setting
+
+        old_projects = bmi.as_list(old_fm.get("projects"))
+        old_people = bmi.as_list(old_fm.get("people"))
+        old_tags = bmi.as_list(old_fm.get("tags"))
+        old_repos = bmi.as_list(old_fm.get("repos"))
+        old_links = bmi.as_list(old_fm.get("links"))
+        old_contradicts = bmi.as_list(old_fm.get("contradicts"))
+
+        if append_update:
+            # Merge list fields on --append-update so adding a link/tag never wipes existing ones.
+            projects_use = _merge_unique(old_projects, projects)
+            people_use = _merge_unique(old_people, people)
+            tags_use = _merge_unique(old_tags, tags)
+            repos_use = _merge_unique(old_repos, repos)
+            links_use = _merge_unique(old_links, links)
+            contradicts_use = _merge_unique(old_contradicts, contradicts)
+            note_line = f"- [{eff_updated}] {normalize_single_line(append_update)}"
+            final_body = append_dated_update_bullet(old_body, note_line)
+        else:
+            projects_use = projects if projects else old_projects
+            people_use = people if people else old_people
+            tags_use = tags if tags else old_tags
+            repos_use = repos if repos else old_repos
+            links_use = links if links else old_links
+            contradicts_use = contradicts if contradicts else old_contradicts
+            final_body = ensure_heading(body_in, title, target_id)
+
+        supersedes_use = supersedes or str(old_fm.get("supersedes") or "").strip()
+        recall_use = recall_hint or str(old_fm.get("recall_hint") or "").strip()
+        source_use = source or str(old_fm.get("source") or "chat").strip()
+    else:
+        verified_val = verified_arg
+        occurred_val = occurred_arg
+        review_val = review_after_arg
+        pin_val = bool(pin_setting)
+        confirm_val = True if mtype in {"profile", "person"} else None
+        projects_use = projects
+        people_use = people
+        tags_use = tags
+        repos_use = repos
+        links_use = links
+        contradicts_use = contradicts
+        supersedes_use = supersedes
+        recall_use = recall_hint
+        source_use = source or "chat"
+        final_body = ensure_heading(body_in, title, target_id)
+
+    meta: dict[str, object] = {
+        "id": target_id,
+        "type": mtype,
+        "status": "active",
+        "created": eff_created,
+        "updated": eff_updated,
+        "occurred": occurred_val or None,
+        "verified": verified_val or None,
+        "review_after": review_val or None,
+        "pin": pin_val,
+        "author": author,
+        "tags": tags_use,
+        "projects": projects_use,
+        "people": people_use,
+        "repos": repos_use,
+        "links": links_use,
+        "contradicts": contradicts_use,
+        "supersedes": supersedes_use or None,
+        "source": source_use,
+        "recall_hint": recall_use,
+        "confirm_required": confirm_val,
+    }
+    rendered = render_memory_markdown(meta, final_body)
+    check_no_secrets(rendered)
+    return rendered, meta, final_body
+
+
 def cmd_upsert(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     try:
@@ -596,100 +832,37 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             old_entry_path = (ROOT / by_id[supersedes].path).resolve()
 
         dest_backup = dest_path.read_text(encoding="utf-8") if dest_path.exists() else None
-        created_parent = not dest_path.parent.exists()
-
         eff_updated = updated_arg or created_arg or today_str
         eff_created = created_arg or eff_updated
+        pin_setting: bool | None = True if args.pin else (False if args.no_pin else None)
 
-        if dest_backup is not None:
-            old_fm, old_body = bmi.parse_frontmatter(dest_backup)
-            preserved_created = str(old_fm.get("created") or "").strip()
-            preserved_verified = str(old_fm.get("verified") or "").strip()
-            preserved_occurred = str(old_fm.get("occurred") or "").strip()
-            preserved_review = str(old_fm.get("review_after") or "").strip()
-            preserved_pin = str(old_fm.get("pin") or "").strip().lower() == "true"
-            raw_confirm = old_fm.get("confirm_required")
-            if raw_confirm is not None and str(raw_confirm).strip().lower() in {"true", "false"}:
-                confirm_val: bool | None = str(raw_confirm).strip().lower() == "true"
-            else:
-                confirm_val = True if mtype in {"profile", "person"} else None
-
-            eff_created = preserved_created or eff_created
-            verified_val = verified_arg or preserved_verified
-            occurred_val = occurred_arg or preserved_occurred
-            review_val = review_after_arg or preserved_review
-            pin_val = True if args.pin else (False if args.no_pin else preserved_pin)
-
-            old_projects = bmi.as_list(old_fm.get("projects"))
-            old_people = bmi.as_list(old_fm.get("people"))
-            old_tags = bmi.as_list(old_fm.get("tags"))
-            old_repos = bmi.as_list(old_fm.get("repos"))
-            old_links = bmi.as_list(old_fm.get("links"))
-            old_contradicts = bmi.as_list(old_fm.get("contradicts"))
-
-            if append_update:
-                # Merge list fields on --append-update so adding a link/tag never wipes existing ones.
-                projects_use = _merge_unique(old_projects, projects)
-                people_use = _merge_unique(old_people, people)
-                tags_use = _merge_unique(old_tags, tags)
-                repos_use = _merge_unique(old_repos, repos)
-                links_use = _merge_unique(old_links, links)
-                contradicts_use = _merge_unique(old_contradicts, contradicts)
-                note_line = f"- [{eff_updated}] {normalize_single_line(append_update)}"
-                final_body = append_dated_update_bullet(old_body, note_line)
-            else:
-                projects_use = projects if projects else old_projects
-                people_use = people if people else old_people
-                tags_use = tags if tags else old_tags
-                repos_use = repos if repos else old_repos
-                links_use = links if links else old_links
-                contradicts_use = contradicts if contradicts else old_contradicts
-                final_body = ensure_heading(body_in, args.title, target_id)
-
-            supersedes_use = supersedes or str(old_fm.get("supersedes") or "").strip()
-            recall_use = (args.recall_hint or "").strip() or str(old_fm.get("recall_hint") or "").strip()
-            source_use = args.source or str(old_fm.get("source") or "chat").strip()
-        else:
-            verified_val = verified_arg
-            occurred_val = occurred_arg
-            review_val = review_after_arg
-            pin_val = bool(args.pin)
-            confirm_val = True if mtype in {"profile", "person"} else None
-            projects_use = projects
-            people_use = people
-            tags_use = tags
-            repos_use = repos
-            links_use = links
-            contradicts_use = contradicts
-            supersedes_use = supersedes
-            recall_use = (args.recall_hint or "").strip()
-            source_use = args.source or "chat"
-            final_body = ensure_heading(body_in, args.title, target_id)
-
-        meta: dict[str, object] = {
-            "id": target_id,
-            "type": mtype,
-            "status": "active",
-            "created": eff_created,
-            "updated": eff_updated,
-            "occurred": occurred_val or None,
-            "verified": verified_val or None,
-            "review_after": review_val or None,
-            "pin": pin_val,
-            "author": author,
-            "tags": tags_use,
-            "projects": projects_use,
-            "people": people_use,
-            "repos": repos_use,
-            "links": links_use,
-            "contradicts": contradicts_use,
-            "supersedes": supersedes_use or None,
-            "source": source_use,
-            "recall_hint": recall_use,
-            "confirm_required": confirm_val,
-        }
-        rendered = render_memory_markdown(meta, final_body)
-        check_no_secrets(rendered)
+        rendered, meta, final_body = _build_upsert_markdown(
+            target_id=target_id,
+            mtype=mtype,
+            author=author,
+            title=args.title,
+            body_in=body_in,
+            append_update=append_update,
+            existing_text=dest_backup,
+            eff_created=eff_created,
+            eff_updated=eff_updated,
+            occurred_arg=occurred_arg,
+            verified_arg=verified_arg,
+            review_after_arg=review_after_arg,
+            pin_setting=pin_setting,
+            projects=projects,
+            people=people,
+            tags=tags,
+            repos=repos,
+            links=links,
+            contradicts=contradicts,
+            supersedes=supersedes,
+            recall_hint=(args.recall_hint or "").strip(),
+            source=args.source,
+        )
+        projects_use = list(meta["projects"])  # type: ignore[arg-type]
+        tags_use = list(meta["tags"])  # type: ignore[arg-type]
+        recall_use = str(meta["recall_hint"] or "")
 
         similar = (
             find_similar_active(
@@ -714,9 +887,10 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         index_touched = False
 
         try:
-            if created_parent:
+            missing_dirs = _missing_ancestors(dest_path.parent)
+            if missing_dirs:
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
-                created_dirs.append(dest_path.parent)
+                created_dirs.extend(missing_dirs)
             backups.append((dest_path, dest_backup))
             dest_path.write_text(rendered, encoding="utf-8")
             touched_rels.append(dest_path.relative_to(ROOT).as_posix())
@@ -732,6 +906,8 @@ def cmd_upsert(args: argparse.Namespace) -> int:
                 touched_rels.append(old_entry_path.relative_to(ROOT).as_posix())
 
             if session_note:
+                _, sess_dest = session_path_for(session_date, session_slug)
+                sess_missing_dirs = _missing_ancestors(sess_dest.parent)
                 session_info = _write_or_append_session(
                     session_date=session_date,
                     slug=session_slug,
@@ -744,8 +920,7 @@ def cmd_upsert(args: argparse.Namespace) -> int:
                     append=True,
                 )
                 backups.append((session_info[1], session_info[2]))
-                if session_info[3]:
-                    created_dirs.append(session_info[1].parent)
+                created_dirs.extend(sess_missing_dirs)
                 touched_rels.append(session_info[1].relative_to(ROOT).as_posix())
 
             # Validate full repository consistency right away.
@@ -1047,7 +1222,9 @@ def cmd_session(args: argparse.Namespace) -> int:
 
     try:
         with mcommit.write_lock(timeout=args.timeout):
-            sid, dest, backup, created_parent, nbytes = _write_or_append_session(
+            _, sess_dest = session_path_for(session_date, args.slug)
+            created_dirs = _missing_ancestors(sess_dest.parent)
+            sid, dest, backup, _, nbytes = _write_or_append_session(
                 session_date=session_date,
                 slug=args.slug,
                 author=author,
@@ -1059,7 +1236,6 @@ def cmd_session(args: argparse.Namespace) -> int:
                 append=args.append,
             )
             rel = dest.relative_to(ROOT).as_posix()
-            created_dirs = [dest.parent] if created_parent else []
             commit_out = ""
             if args.commit:
                 try:
@@ -1110,6 +1286,666 @@ def cmd_session(args: argparse.Namespace) -> int:
         print(f"SESSION_ARCHIVED `{sid}` -> `{rel}` [{nbytes}B, {elapsed_ms}ms, excluded from L0]")
         if commit_out:
             print(commit_out)
+    return 0
+
+
+def _parse_json_multiline(obj: dict[str, object], key: str) -> str:
+    if key not in obj or obj[key] is None:
+        return ""
+    val = obj[key]
+    if not isinstance(val, str):
+        raise ValueError(f"`{key}` must be a string")
+    return val.strip()
+
+
+def _normalize_batch_ops(
+    payload: dict[str, object],
+    *,
+    default_date: str,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    """Pre-validate all batch operations before acquiring lock or touching disk."""
+    _reject_unknown_keys(payload, BATCH_TOP_KEYS, "batch")
+    batch_author_raw = _parse_json_str(payload, "author")
+    batch_author = _validate_author(batch_author_raw) if batch_author_raw else ""
+
+    batch_date = _parse_json_str(payload, "date", default=default_date)
+    if not bmi.valid_date(batch_date):
+        raise ValueError(f"batch `date` must be YYYY-MM-DD; got `{batch_date}`")
+
+    meta_opts: dict[str, object] = {
+        "commit": _parse_json_bool(payload, "commit", default=False),
+        "push": _parse_json_bool(payload, "push", default=False),
+        "all_memory": _parse_json_bool(payload, "all_memory", default=False),
+        "no_index": _parse_json_bool(payload, "no_index", default=False),
+        "no_dup_check": _parse_json_bool(payload, "no_dup_check", default=False),
+        "message": _parse_json_str(payload, "message"),
+    }
+
+    raw_writes = payload.get("writes")
+    if raw_writes is None:
+        writes_list: list[object] = []
+    elif isinstance(raw_writes, list):
+        writes_list = raw_writes
+    else:
+        raise ValueError("`writes` must be a JSON array of operation objects")
+
+    raw_top_session = payload.get("session")
+    if raw_top_session is not None and not isinstance(raw_top_session, dict):
+        raise ValueError("`session` must be a JSON object")
+
+    ops: list[dict[str, object]] = []
+
+    def _validate_session_item(item: dict[str, object], label: str, *, default_append: bool) -> dict[str, object]:
+        _reject_unknown_keys(item, BATCH_SESSION_KEYS, label)
+        slug = _parse_json_str(item, "slug")
+        if not slug:
+            raise ValueError(f"{label}: `slug` is required")
+        item_author_raw = _parse_json_str(item, "author") or batch_author
+        author = _validate_author(item_author_raw)
+        sdate = _parse_json_str(item, "date", default=batch_date)
+        body = _parse_json_multiline(item, "body")
+        if not body:
+            raise ValueError(f"{label}: `body` cannot be empty")
+        title = _parse_json_str(item, "title")
+        recall_hint = _parse_json_str(item, "recall_hint")
+        projects = _parse_json_str_list(item.get("projects"), f"{label}.projects")
+        tags = _parse_json_str_list(item.get("tags"), f"{label}.tags")
+        append_flag = _parse_json_bool(item, "append", default=default_append)
+        sid, dest = session_path_for(sdate, slug)
+        check_no_secrets("\n".join([title, recall_hint, body]))
+        return {
+            "op": "session",
+            "slug": slug,
+            "sid": sid,
+            "dest": dest,
+            "author": author,
+            "date": sdate,
+            "title": title or slug.replace("-", " ").title(),
+            "body": body,
+            "projects": projects,
+            "tags": tags,
+            "recall_hint": recall_hint,
+            "append": bool(append_flag),
+        }
+
+    for idx, raw_item in enumerate(writes_list):
+        label = f"writes[{idx}]"
+        if not isinstance(raw_item, dict):
+            raise ValueError(f"{label}: each item must be a JSON object")
+        op = _parse_json_str(raw_item, "op", default="upsert").lower()
+        if op == "upsert":
+            _reject_unknown_keys(raw_item, BATCH_UPSERT_KEYS, label)
+            target_id = _parse_json_str(raw_item, "id")
+            if not target_id:
+                raise ValueError(f"{label}: `id` is required")
+            mtype = _parse_json_str(raw_item, "type")
+            if mtype not in bmi.TYPES:
+                raise ValueError(f"{label}: unsupported `type` `{mtype}`")
+            item_author_raw = _parse_json_str(raw_item, "author") or batch_author
+            author = _validate_author(item_author_raw)
+
+            created_arg = _parse_json_str(raw_item, "created")
+            updated_arg = _parse_json_str(raw_item, "updated")
+            occurred_arg = _parse_json_str(raw_item, "occurred")
+            verified_arg = _parse_json_str(raw_item, "verified")
+            review_after_arg = _parse_json_str(raw_item, "review_after")
+
+            if created_arg and not bmi.valid_date(created_arg):
+                raise ValueError(f"{label}: `created` must be YYYY-MM-DD; got `{created_arg}`")
+            if updated_arg and not bmi.valid_date(updated_arg):
+                raise ValueError(f"{label}: `updated` must be YYYY-MM-DD; got `{updated_arg}`")
+            if occurred_arg and not bmi.valid_occurred(occurred_arg):
+                raise ValueError(f"{label}: `occurred` must be YYYY-MM-DD or YYYY-MM; got `{occurred_arg}`")
+            if verified_arg and not bmi.valid_date(verified_arg):
+                raise ValueError(f"{label}: `verified` must be YYYY-MM-DD; got `{verified_arg}`")
+            if review_after_arg and review_after_arg != "never" and not bmi.valid_date(review_after_arg):
+                raise ValueError(f"{label}: `review_after` must be YYYY-MM-DD or `never`; got `{review_after_arg}`")
+
+            projects = _parse_json_str_list(raw_item.get("projects"), f"{label}.projects")
+            people = _parse_json_str_list(raw_item.get("people"), f"{label}.people")
+            tags = _parse_json_str_list(raw_item.get("tags"), f"{label}.tags")
+            repos = _parse_json_str_list(raw_item.get("repos"), f"{label}.repos")
+            links = _parse_json_str_list(raw_item.get("links"), f"{label}.links")
+            contradicts = _parse_json_str_list(raw_item.get("contradicts"), f"{label}.contradicts")
+            supersedes = _parse_json_str(raw_item, "supersedes")
+
+            if repos and mtype != "project":
+                raise ValueError(f"{label}: `repos` is only allowed for type=project")
+            if supersedes == target_id or target_id in links or target_id in contradicts:
+                raise ValueError(f"{label}: relation fields cannot point to self `{target_id}`")
+
+            dest_path = target_path_for(mtype, target_id, projects)
+            append_update = _parse_json_str(raw_item, "append_update")
+            body_in = _parse_json_multiline(raw_item, "body")
+            if append_update and body_in:
+                raise ValueError(f"{label}: `append_update` cannot be combined with `body`")
+            if not append_update and not body_in:
+                raise ValueError(f"{label}: provide non-empty `body` or `append_update`")
+
+            title = _parse_json_str(raw_item, "title")
+            recall_hint = _parse_json_str(raw_item, "recall_hint")
+            source = _parse_json_str(raw_item, "source")
+            if source not in {"", "chat", "manual", "import"}:
+                raise ValueError(f"{label}: invalid `source` `{source}`")
+            update_flag = bool(_parse_json_bool(raw_item, "update", default=False))
+            pin_setting = _parse_json_bool(raw_item, "pin", default=None)
+
+            check_no_secrets("\n".join([title, recall_hint, body_in, append_update]))
+
+            # Optional inline piggyback session_note on an upsert item
+            session_note = _parse_json_multiline(raw_item, "session_note")
+            session_slug = _parse_json_str(raw_item, "session_slug", default=target_id)
+            session_date = _parse_json_str(
+                raw_item, "session_date", default=updated_arg or created_arg or batch_date
+            )
+            if session_note:
+                session_path_for(session_date, session_slug)
+                check_no_secrets(session_note)
+
+            ops.append(
+                {
+                    "op": "upsert",
+                    "id": target_id,
+                    "type": mtype,
+                    "author": author,
+                    "dest": dest_path,
+                    "created": created_arg,
+                    "updated": updated_arg,
+                    "occurred": occurred_arg,
+                    "verified": verified_arg,
+                    "review_after": review_after_arg,
+                    "projects": projects,
+                    "people": people,
+                    "tags": tags,
+                    "repos": repos,
+                    "links": links,
+                    "contradicts": contradicts,
+                    "supersedes": supersedes,
+                    "title": title,
+                    "body": body_in,
+                    "append_update": append_update,
+                    "update": update_flag,
+                    "pin": pin_setting,
+                    "recall_hint": recall_hint,
+                    "source": source,
+                    "default_date": batch_date,
+                    "session_note": session_note,
+                    "session_slug": session_slug,
+                    "session_date": session_date,
+                }
+            )
+        elif op == "archive":
+            _reject_unknown_keys(raw_item, BATCH_ARCHIVE_KEYS, label)
+            target_id = _parse_json_str(raw_item, "id")
+            if not target_id or not bmi.ID_RE.match(target_id):
+                raise ValueError(f"{label}: valid `id` is required for archive")
+            arch_date = _parse_json_str(raw_item, "date", default=batch_date)
+            if not bmi.valid_date(arch_date):
+                raise ValueError(f"{label}: `date` must be YYYY-MM-DD; got `{arch_date}`")
+            note = _parse_json_str(raw_item, "note")
+            check_no_secrets(note)
+            ops.append({"op": "archive", "id": target_id, "date": arch_date, "note": note})
+        elif op == "verify":
+            _reject_unknown_keys(raw_item, BATCH_VERIFY_KEYS, label)
+            target_id = _parse_json_str(raw_item, "id")
+            if not target_id or not bmi.ID_RE.match(target_id):
+                raise ValueError(f"{label}: valid `id` is required for verify")
+            ver_date = _parse_json_str(raw_item, "date", default=batch_date)
+            if not bmi.valid_date(ver_date):
+                raise ValueError(f"{label}: `date` must be YYYY-MM-DD; got `{ver_date}`")
+            review_after = _parse_json_str(raw_item, "review_after")
+            if review_after and review_after not in {"never", "clear"} and not bmi.valid_date(review_after):
+                raise ValueError(
+                    f"{label}: `review_after` must be YYYY-MM-DD, `never`, or `clear`; got `{review_after}`"
+                )
+            ops.append(
+                {
+                    "op": "verify",
+                    "id": target_id,
+                    "date": ver_date,
+                    "review_after": review_after,
+                }
+            )
+        elif op == "session":
+            ops.append(_validate_session_item(raw_item, label, default_append=False))
+        else:
+            raise ValueError(
+                f"{label}: unsupported `op` `{op}`; expected upsert, archive, verify, or session"
+            )
+
+    if raw_top_session is not None:
+        ops.append(_validate_session_item(raw_top_session, "session", default_append=True))
+
+    if not ops:
+        raise ValueError("batch payload must contain at least one item in `writes` or a `session` object")
+
+    return ops, meta_opts
+
+
+def cmd_batch(args: argparse.Namespace) -> int:
+    """Apply multiple memory writes + optional session archive atomically under one lock & commit."""
+    t0 = time.monotonic()
+    try:
+        if args.input_file == "-":
+            raw_text = sys.stdin.read()
+        else:
+            raw_text = Path(args.input_file).read_text(encoding="utf-8")
+        if not raw_text.strip():
+            raise ValueError("batch input JSON is empty")
+        decoded = json.loads(raw_text)
+        if not isinstance(decoded, dict):
+            raise ValueError("batch input must be a JSON object")
+
+        today_str = date.today().isoformat()
+        ops, opts = _normalize_batch_ops(decoded, default_date=today_str)
+
+        do_commit = bool(args.commit or opts["commit"])
+        do_push = bool(args.push or opts["push"])
+        do_all_memory = bool(args.all_memory or opts["all_memory"])
+        do_no_index = bool(args.no_index or opts["no_index"])
+        do_no_dup_check = bool(args.no_dup_check or opts["no_dup_check"])
+        commit_message = (args.message or "").strip() or str(opts["message"] or "").strip()
+        if do_commit and not commit_message:
+            raise ValueError('--commit requires -m "<message>" or JSON "message"')
+    except (ValueError, json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    def _execute() -> tuple[int, dict[str, object]]:
+        errors: list[str] = []
+        warnings: list[str] = []
+        initial_entries = bmi.load_entries(errors, warnings)
+        live_by_id: dict[str, tuple[Path, tuple[str, ...], str, str]] = {
+            e.id: ((ROOT / e.path).resolve(), Path(e.path).parts, e.type, e.status)
+            for e in initial_entries
+            if e.id
+        }
+
+        backups_map: dict[Path, str | None] = {}
+        created_dirs: list[Path] = []
+        created_dirs_seen: set[Path] = set()
+        touched_rels: list[str] = []
+        touched_rels_seen: set[str] = set()
+        index_touched = False
+        needs_index = False
+
+        item_results: list[dict[str, object]] = []
+        session_results: list[dict[str, object]] = []
+        upserted_ids: list[str] = []
+        similar_hints: dict[str, list[dict[str, object]]] = {}
+
+        def _track_dirs(parent: Path) -> None:
+            for d in _missing_ancestors(parent):
+                if d not in created_dirs_seen:
+                    created_dirs_seen.add(d)
+                    created_dirs.append(d)
+
+        def _track_rel(path: Path) -> str:
+            rel = path.relative_to(ROOT).as_posix()
+            if rel not in touched_rels_seen:
+                touched_rels_seen.add(rel)
+                touched_rels.append(rel)
+            return rel
+
+        def _run_session_write(
+            *,
+            sdate: str,
+            slug: str,
+            author: str,
+            title: str,
+            note_body: str,
+            projects: list[str],
+            tags: list[str],
+            recall_hint: str,
+            append: bool,
+        ) -> dict[str, object]:
+            _, dest = session_path_for(sdate, slug)
+            _track_dirs(dest.parent)
+            _record_backup(backups_map, dest)
+            sid, written_path, _, _, nbytes = _write_or_append_session(
+                session_date=sdate,
+                slug=slug,
+                author=author,
+                title=title,
+                note_body=note_body,
+                projects=projects,
+                tags=tags,
+                recall_hint=recall_hint,
+                append=append,
+            )
+            rel = _track_rel(written_path)
+            return {"id": sid, "path": rel, "bytes": nbytes}
+
+        try:
+            for op in ops:
+                kind = str(op["op"])
+                if kind == "upsert":
+                    target_id = str(op["id"])
+                    mtype = str(op["type"])
+                    dest_path: Path = op["dest"]  # type: ignore[assignment]
+                    append_update = str(op["append_update"])
+                    update_flag = bool(op["update"])
+                    supersedes = str(op["supersedes"])
+
+                    is_existing = dest_path.exists() or target_id in live_by_id
+                    if is_existing and not (update_flag or append_update):
+                        raise ValueError(
+                            f"`{target_id}` already exists; set `\"update\": true` (or `append_update`) "
+                            "or create a new ID with `supersedes`"
+                        )
+                    if target_id in live_by_id:
+                        existing_abs, _, existing_type, existing_status = live_by_id[target_id]
+                        if existing_abs != dest_path:
+                            raise ValueError(
+                                f"`{target_id}` already exists at `{existing_abs.relative_to(ROOT).as_posix()}` "
+                                f"(type `{existing_type}`); cannot update across different type or directory"
+                            )
+                        if existing_status != "active":
+                            raise ValueError(
+                                f"`{target_id}` is `{existing_status}`; cannot silently reactivate via upsert "
+                                "(create a new record instead)"
+                            )
+                    if append_update and not dest_path.exists():
+                        raise ValueError(
+                            f"`append_update` requires existing file `{dest_path.relative_to(ROOT).as_posix()}`"
+                        )
+
+                    old_entry_path: Path | None = None
+                    old_entry_parts: tuple[str, ...] = ()
+                    if supersedes:
+                        if supersedes not in live_by_id:
+                            raise ValueError(f"`supersedes` target `{supersedes}` does not exist")
+                        sup_path, sup_parts, sup_type, sup_status = live_by_id[supersedes]
+                        if sup_status != "active":
+                            raise ValueError(f"`supersedes` target `{supersedes}` is already `{sup_status}`")
+                        old_entry_path = sup_path
+                        old_entry_parts = sup_parts
+                    else:
+                        sup_type = ""
+
+                    current_text = dest_path.read_text(encoding="utf-8") if dest_path.exists() else None
+                    eff_updated = str(op["updated"]) or str(op["created"]) or str(op["default_date"])
+                    eff_created = str(op["created"]) or eff_updated
+
+                    rendered, meta, final_body = _build_upsert_markdown(
+                        target_id=target_id,
+                        mtype=mtype,
+                        author=str(op["author"]),
+                        title=str(op["title"]),
+                        body_in=str(op["body"]),
+                        append_update=append_update,
+                        existing_text=current_text,
+                        eff_created=eff_created,
+                        eff_updated=eff_updated,
+                        occurred_arg=str(op["occurred"]),
+                        verified_arg=str(op["verified"]),
+                        review_after_arg=str(op["review_after"]),
+                        pin_setting=op["pin"],  # type: ignore[arg-type]
+                        projects=list(op["projects"]),  # type: ignore[arg-type]
+                        people=list(op["people"]),  # type: ignore[arg-type]
+                        tags=list(op["tags"]),  # type: ignore[arg-type]
+                        repos=list(op["repos"]),  # type: ignore[arg-type]
+                        links=list(op["links"]),  # type: ignore[arg-type]
+                        contradicts=list(op["contradicts"]),  # type: ignore[arg-type]
+                        supersedes=supersedes,
+                        recall_hint=str(op["recall_hint"]),
+                        source=str(op["source"]),
+                    )
+                    projects_use = list(meta["projects"])  # type: ignore[arg-type]
+                    tags_use = list(meta["tags"])  # type: ignore[arg-type]
+                    recall_use = str(meta["recall_hint"] or "")
+
+                    _track_dirs(dest_path.parent)
+                    _record_backup(backups_map, dest_path)
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    dest_path.write_text(rendered, encoding="utf-8")
+                    rel = _track_rel(dest_path)
+                    live_by_id[target_id] = (dest_path, Path(rel).parts, mtype, "active")
+                    needs_index = True
+                    if target_id not in upserted_ids:
+                        upserted_ids.append(target_id)
+
+                    if old_entry_path is not None and old_entry_path != dest_path:
+                        _assert_safe_repo_path(old_entry_parts)
+                        _record_backup(backups_map, old_entry_path)
+                        old_text = old_entry_path.read_text(encoding="utf-8")
+                        updated_old = update_frontmatter_fields(
+                            old_text, {"status": "superseded", "updated": eff_updated}
+                        )
+                        old_entry_path.write_text(updated_old, encoding="utf-8")
+                        _track_rel(old_entry_path)
+                        live_by_id[supersedes] = (old_entry_path, old_entry_parts, sup_type, "superseded")
+
+                    if not do_no_dup_check:
+                        active_pool = [
+                            e
+                            for e in initial_entries
+                            if live_by_id.get(e.id, (dest_path, (), "", e.status))[3] == "active"
+                        ]
+                        sim = [
+                            s
+                            for s in find_similar_active(
+                                target_id,
+                                mtype,
+                                projects_use,
+                                tags_use,
+                                bmi.title_of(final_body, target_id),
+                                recall_use,
+                                final_body,
+                                active_pool,
+                            )
+                            if s["id"] != supersedes
+                        ]
+                        if sim:
+                            similar_hints[target_id] = sim
+
+                    item_results.append(
+                        {
+                            "op": "upsert",
+                            "action": "updated" if current_text is not None else "created",
+                            "id": target_id,
+                            "type": mtype,
+                            "path": rel,
+                            "bytes": len(rendered.encode("utf-8")),
+                            "superseded": supersedes if old_entry_path is not None else None,
+                        }
+                    )
+
+                    session_note = str(op["session_note"])
+                    if session_note:
+                        s_info = _run_session_write(
+                            sdate=str(op["session_date"]),
+                            slug=str(op["session_slug"]),
+                            author=str(op["author"]),
+                            title=str(op["title"]) or bmi.title_of(final_body, str(op["session_slug"])),
+                            note_body=session_note,
+                            projects=projects_use,
+                            tags=tags_use,
+                            recall_hint=recall_use,
+                            append=True,
+                        )
+                        session_results.append(s_info)
+
+                elif kind == "archive":
+                    target_id = str(op["id"])
+                    if target_id not in live_by_id:
+                        raise ValueError(f"archive id `{target_id}` not found")
+                    path, rel_parts, existing_type, _ = live_by_id[target_id]
+                    _assert_safe_repo_path(rel_parts)
+                    _record_backup(backups_map, path)
+                    arch_date = str(op["date"])
+                    updated_text = update_frontmatter_fields(
+                        path.read_text(encoding="utf-8"),
+                        {"status": "archived", "updated": arch_date},
+                    )
+                    note = str(op["note"])
+                    if note:
+                        updated_text = (
+                            updated_text.rstrip()
+                            + f"\n\n> Archived ({arch_date}): {normalize_single_line(note)}\n"
+                        )
+                    path.write_text(updated_text, encoding="utf-8")
+                    rel = _track_rel(path)
+                    live_by_id[target_id] = (path, rel_parts, existing_type, "archived")
+                    needs_index = True
+                    item_results.append(
+                        {"op": "archive", "action": "archived", "id": target_id, "path": rel}
+                    )
+
+                elif kind == "verify":
+                    target_id = str(op["id"])
+                    if target_id not in live_by_id:
+                        raise ValueError(f"verify id `{target_id}` not found")
+                    path, rel_parts, _, existing_status = live_by_id[target_id]
+                    if existing_status != "active":
+                        raise ValueError(
+                            f"`{target_id}` is `{existing_status}`; only `active` records can be verified"
+                        )
+                    _assert_safe_repo_path(rel_parts)
+                    _record_backup(backups_map, path)
+                    ver_date = str(op["date"])
+                    review_after = str(op["review_after"])
+                    updates: dict[str, str | None] = {"verified": ver_date}
+                    if review_after == "clear":
+                        updates["review_after"] = None
+                    elif review_after:
+                        updates["review_after"] = review_after
+                    updated_text = update_frontmatter_fields(path.read_text(encoding="utf-8"), updates)
+                    bmi.parse_frontmatter(updated_text)
+                    path.write_text(updated_text, encoding="utf-8")
+                    rel = _track_rel(path)
+                    item_results.append(
+                        {
+                            "op": "verify",
+                            "action": "verified",
+                            "id": target_id,
+                            "path": rel,
+                            "verified": ver_date,
+                        }
+                    )
+
+                elif kind == "session":
+                    s_info = _run_session_write(
+                        sdate=str(op["date"]),
+                        slug=str(op["slug"]),
+                        author=str(op["author"]),
+                        title=str(op["title"]),
+                        note_body=str(op["body"]),
+                        projects=list(op["projects"]),  # type: ignore[arg-type]
+                        tags=list(op["tags"]),  # type: ignore[arg-type]
+                        recall_hint=str(op["recall_hint"]),
+                        append=bool(op["append"]),
+                    )
+                    session_results.append(s_info)
+
+            # Validate full repository consistency once after all writes are staged on disk.
+            v_errors: list[str] = []
+            v_warnings: list[str] = []
+            new_entries = bmi.load_entries(v_errors, v_warnings)
+            bmi.validate_relations(new_entries, v_errors, v_warnings)
+            if v_errors:
+                raise ValueError("validation failed:\n  - " + "\n  - ".join(v_errors))
+
+            suggested_links: dict[str, list[str]] = {}
+            for uid in upserted_ids:
+                cands = compute_link_suggestions(new_entries, uid)
+                if cands:
+                    suggested_links[uid] = cands
+
+            commit_msg = ""
+            if do_commit:
+                index_touched = True
+                res = mcommit.commit_and_sync(
+                    message=commit_message,
+                    files=[] if do_all_memory else touched_rels,
+                    stage_all_memory=do_all_memory,
+                    do_push=do_push,
+                    timeout=args.timeout,
+                    lock_already_held=True,
+                )
+                if not res.ok:
+                    if not res.committed:
+                        _rollback_files_and_index(
+                            list(backups_map.items()), created_dirs, touched_rels, restore_index=True
+                        )
+                        return res.exit_code, {"error": res.message}
+                    return res.exit_code, {
+                        "error": (
+                            f"{res.message}\n"
+                            "note: local commit was created; worktree preserved without rollback."
+                        )
+                    }
+                commit_msg = res.message
+            elif needs_index and not do_no_index:
+                index_touched = True
+                ok_idx, idx_out = _rebuild_index_checked()
+                if not ok_idx:
+                    raise ValueError(f"index rebuild failed:\n{idx_out}")
+        except Exception:
+            _rollback_files_and_index(
+                list(backups_map.items()), created_dirs, touched_rels, restore_index=index_touched
+            )
+            raise
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        result: dict[str, object] = {
+            "count": len(item_results) + len(session_results),
+            "items": item_results,
+            "sessions": session_results,
+            "touched_files": touched_rels,
+            "similar_active": similar_hints,
+            "suggested_links": suggested_links,
+            "committed": do_commit,
+            "commit_result": commit_msg or None,
+            "elapsed_ms": elapsed_ms,
+        }
+        return 0, result
+
+    try:
+        with mcommit.write_lock(timeout=args.timeout):
+            code, result = _execute()
+    except TimeoutError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if code != 0:
+        print(str(result.get("error") or "batch write failed"), file=sys.stderr)
+        return code
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        f"BATCH_OK ({len(result['items'])} memory op(s), {len(result['sessions'])} session note(s)) "
+        f"[{result['elapsed_ms']}ms]"
+    )
+    for item in result["items"]:  # type: ignore[union-attr]
+        op_name = item["op"]
+        if op_name == "upsert":
+            verb = "UPDATED" if item["action"] == "updated" else "WROTE"
+            sup = f" (superseded `{item['superseded']}`)" if item.get("superseded") else ""
+            print(f"  - {verb} `{item['id']}` -> `{item['path']}`{sup} [{item['bytes']}B]")
+        elif op_name == "archive":
+            print(f"  - ARCHIVED `{item['id']}` -> `{item['path']}`")
+        elif op_name == "verify":
+            print(f"  - VERIFIED `{item['id']}` (verified:{item['verified']}, updated preserved)")
+    for s_item in result["sessions"]:  # type: ignore[union-attr]
+        print(f"  - SESSION_ARCHIVED `{s_item['id']}` -> `{s_item['path']}` [{s_item['bytes']}B, excluded from L0]")
+    if result["similar_active"]:
+        print("Similar active records:")
+        for uid, items in result["similar_active"].items():  # type: ignore[union-attr]
+            ids_str = ", ".join(f"{x['id']}({x['type']})" for x in items)
+            print(f"  - {uid}: {ids_str}")
+    if result["suggested_links"]:
+        print("Suggested links:")
+        for uid, cands in result["suggested_links"].items():  # type: ignore[union-attr]
+            print(f"  - {uid}: {', '.join(cands)}")
+    if result["commit_result"]:
+        print(result["commit_result"])
     return 0
 
 
@@ -1204,6 +2040,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_se.add_argument("--timeout", type=int, default=DEFAULT_LOCK_TIMEOUT, help="Lock timeout in seconds")
     p_se.add_argument("--json", action="store_true", help="Emit JSON result with latency/size metrics")
     p_se.set_defaults(func=cmd_session)
+
+    # batch
+    p_ba = sub.add_parser(
+        "batch",
+        help="Atomically apply multiple memory ops + optional session archive from JSON under one lock and commit",
+    )
+    p_ba.add_argument("--input-file", default="-", help="JSON payload path (default: `-` reads stdin)")
+    p_ba.add_argument("--no-dup-check", action="store_true", help="Skip active similarity hint scan")
+    p_ba.add_argument("--no-index", action="store_true", help="Skip index rebuild when not committing")
+    p_ba.add_argument("--commit", action="store_true", help="Rebuild index and commit all touched files under write lock")
+    p_ba.add_argument("--all-memory", action="store_true", help="With --commit, stage all pending memory/session edits")
+    p_ba.add_argument("-m", "--message", default="", help="Commit message (required with --commit)")
+    p_ba.add_argument("--push", action="store_true", help="Push origin/main after commit (when authorized)")
+    p_ba.add_argument("--timeout", type=int, default=DEFAULT_LOCK_TIMEOUT, help="Lock timeout in seconds")
+    p_ba.add_argument("--json", action="store_true", help="Emit JSON result with latency/size metrics")
+    p_ba.set_defaults(func=cmd_batch)
 
     return parser
 
