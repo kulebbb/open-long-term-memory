@@ -62,6 +62,7 @@ class InstallAgentSkillsTestCase(unittest.TestCase):
         self.assertEqual(text.count(END_MARK), 1)
         self.assertIn(str(self.repo.resolve()), text)
         self.assertIn("scripts/memory-ctx.sh", text)
+        self.assertIn("scripts/memory-write.sh", text)
         self.assertIn("scripts/memory-commit.sh", text)
         self.assertIn("scripts/memory-inbox.sh", text)
 
@@ -105,6 +106,11 @@ class InstallAgentSkillsTestCase(unittest.TestCase):
         self.assertEqual(claude.returncode, 0, claude.stderr)
         self.assertTrue((self.home / ".claude" / "skills" / "recall-long-term-memory").is_symlink())
         self.assertTrue((self.home / ".claude" / "CLAUDE.md").is_file())
+
+        agy = self.run_installer("--agent", "antigravity")
+        self.assertEqual(agy.returncode, 0, agy.stderr)
+        self.assertTrue((self.home / ".gemini" / "config" / "skills" / "recall-long-term-memory").is_symlink())
+        self.assertTrue((self.home / ".gemini" / "GEMINI.md").is_file())
 
         generic_skills = self.root / "generic" / "skills"
         generic_instructions = self.root / "generic" / "INSTRUCTIONS.md"

@@ -71,6 +71,12 @@ RADAR_PEOPLE_LIMIT = 15
 RADAR_PROJECTS_LIMIT = 20
 RADAR_TOPICS_LIMIT = 15
 INDEX_PROJECTS_LIMIT = 20
+STARTUP_PROJECT_DECISIONS_LIMIT = 15
+STARTUP_PROJECT_JOURNAL_LIMIT = 10
+STARTUP_PROJECT_PEOPLE_LIMIT = 15
+STARTUP_PROJECT_OTHER_LIMIT = 10
+BLOAT_PROJECT_ACTIVE_THRESHOLD = 40
+OLD_SESSION_DAYS = 365
 STALE_OPEN_LOOP_DAYS = 21
 STALE_TEMP_DECISION_DAYS = 30
 STALE_JOURNAL_DAYS = 45
@@ -749,9 +755,14 @@ def project_groups(entries: list[Entry]) -> dict[str, list[Entry]]:
 
 
 def project_page_block(
-    from_rel: str, slug: str, members: list[Entry], persons: dict[str, Entry]
+    from_rel: str,
+    slug: str,
+    members: list[Entry],
+    persons: dict[str, Entry],
+    *,
+    startup_compact: bool = False,
 ) -> str:
-    """Render the project aggregation page."""
+    """Render the project aggregation page (bounded when `startup_compact=True`)."""
     visible = [entry for entry in members if entry.status != "archived"]
     active = [entry for entry in visible if entry.status == "active"]
     own = [
@@ -764,10 +775,11 @@ def project_page_block(
     # A person is related when their record lists this project or another
     # project-scoped fact references that person.
     basis: dict[str, list[str]] = {}
-    for entry in visible:
+    person_source = active if startup_compact else visible
+    for entry in person_source:
         if entry.type == "person":
             basis.setdefault(entry.id, []).append("person record's project field")
-    for entry in visible:
+    for entry in person_source:
         if entry.type == "person":
             continue
         for person_id in entry.people:
@@ -794,39 +806,152 @@ def project_page_block(
         lines.append("")
         lines.append("| person | basis | summary |")
         lines.append("|--------|------|---------|")
-        for person_id in sorted(basis):
+        person_ids = sorted(basis)
+        if startup_compact and len(person_ids) > STARTUP_PROJECT_PEOPLE_LIMIT:
+            person_ids.sort(key=lambda pid: (persons[pid].pin, persons[pid].updated), reverse=True)
+            shown_pids = person_ids[:STARTUP_PROJECT_PEOPLE_LIMIT]
+            hidden_p = len(person_ids) - len(shown_pids)
+        else:
+            shown_pids = person_ids
+            hidden_p = 0
+        for person_id in shown_pids:
             person = persons[person_id]
             why = ", ".join(sorted(set(basis[person_id])))
             lines.append(
                 f"| [{person.id}]({rel_link(from_rel, person.path)}) | {esc(why)} | "
                 f"{esc(person.summary)} |"
             )
+        if hidden_p > 0:
+            lines.append(
+                f"\n*(+{hidden_p} more related person(s); see `{from_rel}` or query with `memory-ctx.sh`)*"
+            )
 
     section_types = {type_key for type_key, _ in PROJECT_SECTIONS}
     for type_key, label in PROJECT_SECTIONS:
-        rows = sort_entries(
-            [entry for entry in visible if entry.type == type_key],
-            by_event_date=(type_key == "journal"),
-        )
-        if not rows:
+        all_rows = [entry for entry in visible if entry.type == type_key]
+        if not all_rows:
             continue
-        lines.append("")
-        lines.append(f"## {label}")
-        lines.append("")
-        lines.append(render_linked_table(from_rel, rows).rstrip("\n"))
+        if startup_compact and type_key in {"decision", "journal"}:
+            active_rows = sort_entries(
+                [e for e in all_rows if e.status == "active"],
+                by_event_date=(type_key == "journal"),
+            )
+            if type_key == "decision":
+                active_rows.sort(key=lambda e: e.pin, reverse=True)
+                cap = STARTUP_PROJECT_DECISIONS_LIMIT
+            else:
+                cap = STARTUP_PROJECT_JOURNAL_LIMIT
+            shown_rows = active_rows[:cap]
+            extra_active = len(active_rows) - len(shown_rows)
+            sup_cnt = sum(1 for e in all_rows if e.status == "superseded")
+            if not shown_rows and not sup_cnt:
+                continue
+            lines.append("")
+            lines.append(f"## {label}")
+            lines.append("")
+            if shown_rows:
+                lines.append(render_linked_table(from_rel, shown_rows).rstrip("\n"))
+            if extra_active > 0 or sup_cnt > 0:
+                parts: list[str] = []
+                if extra_active > 0:
+                    parts.append(f"+{extra_active} more active")
+                if sup_cnt > 0:
+                    parts.append(f"{sup_cnt} superseded")
+                hint_flag = "--type journal --timeline" if type_key == "journal" else "--type decision --all"
+                lines.append(
+                    f"\n*({', '.join(parts)}; query with `sh scripts/memory-ctx.sh query --project {slug} {hint_flag}`)*"
+                )
+        else:
+            rows = sort_entries(all_rows, by_event_date=(type_key == "journal"))
+            if startup_compact and type_key == "open-loop":
+                rows = [e for e in rows if e.status == "active"]
+                if not rows:
+                    continue
+            lines.append("")
+            lines.append(f"## {label}")
+            lines.append("")
+            lines.append(render_linked_table(from_rel, rows).rstrip("\n"))
 
     others = [
         entry
-        for entry in visible
+        for entry in (active if startup_compact else visible)
         if entry.type not in section_types and entry.type not in {"person", "project"}
     ]
     if others:
+        sorted_others = sort_entries(others)
+        if startup_compact and len(sorted_others) > STARTUP_PROJECT_OTHER_LIMIT:
+            sorted_others.sort(key=lambda e: e.pin, reverse=True)
+            shown_others = sorted_others[:STARTUP_PROJECT_OTHER_LIMIT]
+            hidden_o = len(sorted_others) - len(shown_others)
+        else:
+            shown_others = sorted_others
+            hidden_o = 0
         lines.append("")
         lines.append("## Other facts")
         lines.append("")
-        lines.append(render_linked_table(from_rel, sort_entries(others)).rstrip("\n"))
+        lines.append(render_linked_table(from_rel, shown_others).rstrip("\n"))
+        if hidden_o > 0:
+            lines.append(
+                f"\n*(+{hidden_o} more fact(s); query with `sh scripts/memory-ctx.sh query --project {slug}`)*"
+            )
 
     return "\n".join(lines) + "\n"
+
+
+def pin_overflow_report(
+    entries: list[Entry],
+    groups: dict[str, list[Entry]],
+) -> list[dict[str, object]]:
+    """Detect radar lanes where `pin: true` count exceeds the L0 cap (silent truncation risk)."""
+    overflows: list[dict[str, object]] = []
+    pinned_people = [e.id for e in entries if e.type == "person" and e.status == "active" and e.pin]
+    if len(pinned_people) > RADAR_PEOPLE_LIMIT:
+        overflows.append(
+            {
+                "lane": "people",
+                "pinned_count": len(pinned_people),
+                "limit": RADAR_PEOPLE_LIMIT,
+                "ids": sorted(pinned_people),
+            }
+        )
+
+    pinned_projects: list[str] = []
+    for slug in sorted(groups):
+        active_own = [
+            e
+            for e in groups[slug]
+            if e.status == "active" and e.type == "project" and e.path.startswith(f"projects/{slug}/")
+        ]
+        primary = next((item for item in active_own if item.id == f"project-{slug}"), None)
+        if primary is None and active_own:
+            primary = sort_entries(active_own)[0]
+        if primary is not None and primary.pin:
+            pinned_projects.append(slug)
+    if len(pinned_projects) > RADAR_PROJECTS_LIMIT:
+        overflows.append(
+            {
+                "lane": "projects",
+                "pinned_count": len(pinned_projects),
+                "limit": RADAR_PROJECTS_LIMIT,
+                "ids": pinned_projects,
+            }
+        )
+
+    pinned_topics = [
+        e.id
+        for e in entries
+        if e.type == "profile" and e.status == "active" and len(e.projects) != 1 and e.pin
+    ]
+    if len(pinned_topics) > RADAR_TOPICS_LIMIT:
+        overflows.append(
+            {
+                "lane": "topics",
+                "pinned_count": len(pinned_topics),
+                "limit": RADAR_TOPICS_LIMIT,
+                "ids": sorted(pinned_topics),
+            }
+        )
+    return overflows
 
 
 def _format_radar_line(prefix: str, labels: list[str], limit: int) -> str:
@@ -1343,14 +1468,16 @@ def estimate_tokens(text: str) -> int:
     return cjk + (other + 3) // 4
 
 
-def collect_session_archive_stats() -> dict[str, int]:
+def collect_session_archive_stats(today: date | None = None) -> dict[str, int]:
     """Count cold-archive session notes under `sessions/` without indexing them into L0."""
     base = ROOT / SESSIONS_DIR
     if not base.is_dir():
-        return {"files": 0, "bytes": 0}
+        return {"files": 0, "bytes": 0, "old_files": 0}
+    ref_day = today or date.today()
     visible = git_visible_files()
     count = 0
     total_bytes = 0
+    old_files = 0
     for path in sorted(base.rglob("*.md")):
         if path.is_symlink() or path.name.startswith((".", "_")):
             continue
@@ -1362,10 +1489,19 @@ def collect_session_archive_stats() -> dict[str, int]:
             count += 1
         except OSError:
             continue
-    return {"files": count, "bytes": total_bytes}
+        # Detect notes older than OLD_SESSION_DAYS from filename/subdir date without reading content.
+        m_full = re.search(r"(\d{4}-\d{2}-\d{2})", path.stem)
+        s_day: date | None = None
+        if m_full and valid_date(m_full.group(1)):
+            s_day = date.fromisoformat(m_full.group(1))
+        elif YEAR_MONTH_RE.match(path.parent.name) and valid_occurred(path.parent.name):
+            s_day = date.fromisoformat(f"{path.parent.name}-01")
+        if s_day is not None and (ref_day - s_day).days >= OLD_SESSION_DAYS:
+            old_files += 1
+    return {"files": count, "bytes": total_bytes, "old_files": old_files}
 
 
-def collect_stats(entries: list[Entry]) -> dict[str, object]:
+def collect_stats(entries: list[Entry], today: date | None = None) -> dict[str, object]:
     """Collect read-only repository size, L0 budget, relation, and cold-archive metrics."""
     by_type = {t: 0 for t in sorted(TYPES)}
     by_status = {s: 0 for s in sorted(STATUSES)}
@@ -1392,7 +1528,8 @@ def collect_stats(entries: list[Entry]) -> dict[str, object]:
     blocks = build_blocks(entries)
     radar_text = blocks.get("moc/radar.md", "")
     index_text = blocks.get("INDEX.md", "")
-    sessions_stats = collect_session_archive_stats()
+    sessions_stats = collect_session_archive_stats(today=today)
+    pin_overflows = pin_overflow_report(entries, groups)
 
     return {
         "total_entries": len(entries),
@@ -1402,6 +1539,7 @@ def collect_stats(entries: list[Entry]) -> dict[str, object]:
         "unfiled_active": len(unfiled(entries)),
         "with_occurred": with_occurred,
         "pinned": pinned,
+        "pin_overflow": pin_overflows,
         "relations": {
             "supersedes": supersedes_cnt,
             "contradicts": contradicts_cnt,
@@ -1423,16 +1561,23 @@ def format_stats_report(stats: dict[str, object]) -> str:
     rels = stats["relations"]  # type: ignore[assignment]
     l0 = stats["l0_budget"]  # type: ignore[assignment]
     sess = stats["sessions_archive"]  # type: ignore[assignment]
+    pin_overflows = stats.get("pin_overflow") or []
     type_parts = ", ".join(f"{k}={v}" for k, v in by_type.items())
     status_parts = ", ".join(f"{k}={v}" for k, v in by_status.items())
+    old_part = f", {sess['old_files']} older than {OLD_SESSION_DAYS}d" if sess.get("old_files") else ""
     lines = [
         f"Total entries: {stats['total_entries']} ({status_parts})",
         f"By type: {type_parts}",
         f"Anchors & metadata: active_projects={stats['active_projects']}, unfiled={stats['unfiled_active']}, occurred={stats['with_occurred']}, pinned={stats['pinned']}",
         f"Relations: supersedes={rels['supersedes']}, contradicts={rels['contradicts']}, links={rels['links']}",
         f"L0 budget: radar={l0['radar_chars']} chars (~{l0['radar_est_tokens']} tok), INDEX={l0['index_chars']} chars (~{l0['index_est_tokens']} tok)",
-        f"Cold archive (sessions/): {sess['files']} file(s), {sess['bytes']} bytes (excluded from L0)",
+        f"Cold archive (sessions/): {sess['files']} file(s), {sess['bytes']} bytes{old_part} (excluded from L0)",
     ]
+    for ov in pin_overflows:  # type: ignore[union-attr]
+        lines.append(
+            f"Warning: pinned `{ov['lane']}` ({ov['pinned_count']}) exceeds L0 radar cap ({ov['limit']}); "
+            "oldest pinned items will be truncated — unpin lower-priority entries."
+        )
     return "\n".join(lines)
 
 
@@ -1525,6 +1670,11 @@ def main(argv: list[str] | None = None) -> int:
             errors.append(message)
         else:
             warnings.append(message)
+    for ov in pin_overflow_report(entries, project_groups(entries)):
+        warnings.append(
+            f"moc/radar.md: pinned `{ov['lane']}` ({ov['pinned_count']}) exceeds L0 cap ({ov['limit']}); "
+            "oldest pinned items are truncated from radar"
+        )
 
     if errors:
         for message in warnings:

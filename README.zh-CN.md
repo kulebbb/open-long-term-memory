@@ -179,14 +179,16 @@ sh scripts/memory-ctx.sh "$PWD"
 # 盘中 BM25 渐进检索（支持 --all、--since/--until、--timeline、--snippets、--include-sessions）
 sh scripts/memory-ctx.sh query <关键词...>
 
-# 只读尘封体检与仓库规模 / L0 预算统计
+# 只读 PA 健康探针（记忆园丁）、尘封体检与仓库规模 / L0 预算统计
+sh scripts/memory-ctx.sh health [--limit 5] [--json]
 sh scripts/memory-ctx.sh stale --limit 5
 sh scripts/memory-ctx.sh stats [--json]
 
-# 单步或整批原子写入 / 替代 / 归档 / 复核 / 可选 sessions/ 冷归档
+# 单步或整批原子写入 / 替代 / 归档 / 复核 / sessions/ 冷归档 / 项目安全改名
 sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
 sh scripts/memory-write.sh batch --commit -m "memory(session): ..." < payload.json
 sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
+sh scripts/memory-write.sh rename-project <旧slug> <新slug> --commit -m "memory(project): rename <old> to <new>"
 
 # 内核锁原子提交（自动重建索引并自愈派生索引 rebase 冲突）
 sh scripts/memory-commit.sh -m "memory(decision): ..." <记忆文件...>

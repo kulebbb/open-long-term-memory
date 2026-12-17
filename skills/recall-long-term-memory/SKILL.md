@@ -19,7 +19,7 @@ For routine startup and mid-conversation lookups, run the lightweight CLI direct
 # 1. One-step startup context (skip if a SessionStart Hook already injected [MEMORY ... · Hook auto-inject])
 sh "<clone>/scripts/memory-ctx.sh" "$PWD"
 
-# 2. Mid-chat BM25 lookup (supports plurals/stems, CJK bigrams, and context snippets)
+# 2. Mid-chat BM25 lookup (pass 2-4 concise keywords + 1 synonym rather than a full sentence)
 sh "<clone>/scripts/memory-ctx.sh" query <term-or-exact-id...>
 
 # 3. Multi-session aggregation & date-window / chronological timeline queries
@@ -30,12 +30,13 @@ sh "<clone>/scripts/memory-ctx.sh" query <term...> --type journal,decision --sni
 sh "<clone>/scripts/memory-ctx.sh" query <term...> --all
 sh "<clone>/scripts/memory-ctx.sh" query <term...> --include-sessions
 
-# 5. Read-only stale audit & repository/L0 budget stats
+# 5. Read-only health probe (PA Memory Gardener), stale audit, and repository/L0 budget stats
+sh "<clone>/scripts/memory-ctx.sh" health [--limit 5] [--json]
 sh "<clone>/scripts/memory-ctx.sh" stale [--limit 5]
 sh "<clone>/scripts/memory-ctx.sh" stats [--json]
 ```
 
-`memory-ctx.sh` throttles `memory-sync.sh` (15-minute clean cache, 60-second offline cache; Hook mode always syncs fresh; pass `--sync` to force), matches `$PWD` or `git remote` against `project` `repos` / `<slug>`, prints `moc/project-<slug>.md` plus the bounded 3-line `moc/radar.md`, and ranks `query` hits with standard-library BM25 + field weights (auto-expanding 1–3 hits with relations, or listing L1 summaries with matching context lines). Candidate proposals in `inbox/` and cold-archive session notes in `sessions/` are excluded from routine startup/L0 recall (pass `--include-sessions` when recalling a past assistant-generated list, link, or comparison).
+`memory-ctx.sh` throttles `memory-sync.sh` (15-minute clean cache, 60-second offline cache; Hook mode always syncs fresh; pass `--sync` to force), matches `$PWD` or `git remote` against `project` `repos` / `<slug>`, prints a bounded startup view of `moc/project-<slug>.md` (all active open loops + recent active decisions/journal) plus the bounded 3-line `moc/radar.md`, and ranks `query` hits with standard-library BM25 backed by a disposable `.git/memory-ctx-index.json` cache (auto-expanding 1–3 hits, or Top-1 + L1 summaries on broader hits). For colloquial or CJK questions, split the question into 2–4 core nouns/aliases instead of passing an entire sentence so BM25 stays sharp without any embedding model. Candidate proposals in `inbox/` and cold-archive session notes in `sessions/` are excluded from routine startup/L0 recall (pass `--include-sessions` when recalling a past assistant-generated list, link, or comparison).
 
 ## When to run deep manual recall
 
