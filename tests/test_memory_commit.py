@@ -196,6 +196,72 @@ class MemoryCommitTestCase(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+    def test_pre_commit_hook_blocks_unstaged_sessions_files(self) -> None:
+        hook_dir = self.clone_a / ".githooks"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit", hook_dir / "pre-commit")
+        _git(self.clone_a, "config", "core.hooksPath", ".githooks")
+
+        # Stage a valid decision while leaving an unstaged sessions/ note in the worktree.
+        dec = self.clone_a / "decisions" / "dec-2026-01-22-hook.md"
+        dec.write_text(
+            "---\n"
+            "id: dec-2026-01-22-hook\n"
+            "type: decision\n"
+            "status: active\n"
+            "created: 2026-01-22\n"
+            "updated: 2026-01-22\n"
+            "author: test-agent\n"
+            "projects: [demo]\n"
+            "---\n\n"
+            "# Hook test\n\nConclusion: Verify pre-commit monitors sessions/.\n",
+            encoding="utf-8",
+        )
+        _git(self.clone_a, "add", "decisions/dec-2026-01-22-hook.md")
+
+        # First commit while sessions/ does not exist yet must succeed cleanly.
+        ci_before_sessions = subprocess.run(
+            ["git", "commit", "-m", "commit before sessions dir exists"],
+            cwd=self.clone_a,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ci_before_sessions.returncode, 0, ci_before_sessions.stderr)
+
+        # Stage another valid decision while leaving an unstaged sessions/ note in the worktree.
+        dec2 = self.clone_a / "decisions" / "dec-2026-01-23-hook.md"
+        dec2.write_text(
+            dec.read_text(encoding="utf-8").replace("dec-2026-01-22-hook", "dec-2026-01-23-hook"),
+            encoding="utf-8",
+        )
+        _git(self.clone_a, "add", "decisions/dec-2026-01-23-hook.md")
+
+        sess_dir = self.clone_a / "sessions" / "2026-01"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (sess_dir / "session-2026-01-22-notes.md").write_text("# Unstaged session note\n", encoding="utf-8")
+
+        ci_blocked = subprocess.run(
+            ["git", "commit", "-m", "should fail with unstaged session"],
+            cwd=self.clone_a,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(ci_blocked.returncode, 0)
+        self.assertIn("session-2026-01-22-notes.md", ci_blocked.stderr)
+
+        # Once staged, bare git commit passes the hook cleanly.
+        _git(self.clone_a, "add", "sessions/2026-01/session-2026-01-22-notes.md")
+        ci_ok = subprocess.run(
+            ["git", "commit", "-m", "commit with staged session"],
+            cwd=self.clone_a,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ci_ok.returncode, 0, ci_ok.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

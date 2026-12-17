@@ -12,8 +12,9 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 # The index is generated from the worktree. Refuse a commit that would publish
-# an index describing memory files which are not part of that commit.
-DIRS="profile people projects decisions journal open-loops"
+# an index describing memory files which are not part of that commit (and keep
+# directory coverage aligned with scripts/memory_commit.py, including sessions/).
+DIRS="profile people projects decisions journal open-loops sessions"
 DIRTY="$( {
   git diff --name-only -- $DIRS
   git ls-files --others --exclude-standard -- $DIRS

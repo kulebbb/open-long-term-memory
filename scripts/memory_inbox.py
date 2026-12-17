@@ -206,6 +206,8 @@ def render_proposal_markdown(meta: dict[str, object], body: str) -> str:
         "target_id",
         "type",
         "created",
+        "occurred",
+        "pin",
         "author",
         "verification",
         "evidence",
@@ -221,6 +223,12 @@ def render_proposal_markdown(meta: dict[str, object], body: str) -> str:
     for k in scalar_order:
         val = meta.get(k)
         if val is None or val == "":
+            continue
+        if k == "pin":
+            if str(val).strip().lower() == "true":
+                lines.append("pin: true")
+            elif str(val).strip().lower() == "false":
+                lines.append("pin: false")
             continue
         lines.append(f"{k}: {sanitize_scalar(str(val))}")
     for k in list_order:
@@ -241,9 +249,25 @@ def render_target_markdown(
     *,
     preserved_created: str = "",
     preserved_verified: str = "",
+    preserved_occurred: str = "",
+    preserved_review_after: str = "",
+    preserved_pin: bool = False,
+    preserved_confirm: bool | None = None,
 ) -> str:
     mtype = as_str(fields["type"])
     created_val = preserved_created or as_str(fields.get("created")) or today_str
+    occurred_raw = as_str(fields.get("occurred"))
+    occurred_val = occurred_raw or preserved_occurred
+    review_after = as_str(fields.get("review_after")) or preserved_review_after
+
+    raw_pin = as_str(fields.get("pin")).lower()
+    if raw_pin == "true":
+        pin_val = True
+    elif raw_pin == "false":
+        pin_val = False
+    else:
+        pin_val = preserved_pin
+
     lines = [
         "---",
         f"id: {as_str(fields['target_id'])}",
@@ -251,13 +275,16 @@ def render_target_markdown(
         "status: active",
         f"created: {created_val}",
         f"updated: {today_str}",
-        f"author: {sanitize_scalar(as_str(fields['author']))}",
     ]
+    if occurred_val and bmi.valid_occurred(occurred_val):
+        lines.append(f"occurred: {occurred_val}")
     if preserved_verified and bmi.valid_date(preserved_verified):
         lines.append(f"verified: {preserved_verified}")
-    review_after = as_str(fields.get("review_after"))
     if review_after:
         lines.append(f"review_after: {sanitize_scalar(review_after)}")
+    if pin_val:
+        lines.append("pin: true")
+    lines.append(f"author: {sanitize_scalar(as_str(fields['author']))}")
 
     for lk in ("tags", "projects", "people", "repos", "links", "contradicts"):
         items = as_list(fields.get(lk))
@@ -277,8 +304,10 @@ def render_target_markdown(
     if recall_hint:
         lines.append(f"recall_hint: {sanitize_scalar(recall_hint)}")
 
-    if mtype in {"profile", "person"}:
+    if preserved_confirm is True or (preserved_confirm is None and mtype in {"profile", "person"}):
         lines.append("confirm_required: true")
+    elif preserved_confirm is False:
+        lines.append("confirm_required: false")
 
     lines.append("---")
     lines.append("")
@@ -290,6 +319,32 @@ def render_target_markdown(
     lines.append(body_clean)
     lines.append("")
     return "\n".join(lines)
+
+
+def _assert_safe_repo_path(rel_parts: tuple[str, ...]) -> Path:
+    """Reject any symbolic link along the path chain and ensure target stays under ROOT."""
+    root_res = ROOT.resolve()
+    cur = ROOT
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"refusing to write through symbolic link: `{cur.relative_to(ROOT)}`")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_res):
+        raise ValueError(f"target path escapes repository root: `{resolved}`")
+    return resolved
+
+
+def _missing_ancestors(target_dir: Path) -> list[Path]:
+    """Return missing parent directories under ROOT in top-down creation order."""
+    root_res = ROOT.resolve()
+    missing: list[Path] = []
+    cur = target_dir
+    while cur != root_res and cur.is_relative_to(root_res) and not cur.exists():
+        missing.append(cur)
+        cur = cur.parent
+    missing.reverse()
+    return missing
 
 
 def target_path_for(fields: dict[str, object], override_project: str = "") -> Path:
@@ -305,11 +360,11 @@ def target_path_for(fields: dict[str, object], override_project: str = "") -> Pa
         slug = override_project.strip() or (projects[0] if len(projects) == 1 else "")
         if not slug or not bmi.ID_RE.match(slug):
             raise ValueError("type=project requires a single valid project slug (--projects <slug>)")
-        base_dir = (ROOT / "projects" / slug).resolve()
-        dest = (base_dir / f"{target_id}.md").resolve()
+        base_dir = _assert_safe_repo_path(("projects", slug))
+        dest = _assert_safe_repo_path(("projects", slug, f"{target_id}.md"))
     else:
-        base_dir = (ROOT / TYPE_DIRS[mtype]).resolve()
-        dest = (base_dir / f"{target_id}.md").resolve()
+        base_dir = _assert_safe_repo_path((TYPE_DIRS[mtype],))
+        dest = _assert_safe_repo_path((TYPE_DIRS[mtype], f"{target_id}.md"))
 
     if not dest.is_relative_to(base_dir):
         raise ValueError(f"target path escapes content directory: `{dest}`")
@@ -455,6 +510,11 @@ def cmd_propose(args: argparse.Namespace) -> int:
         print(f"error: --review-after must be YYYY-MM-DD or `never`; got `{args.review_after}`", file=sys.stderr)
         return 2
 
+    occurred = (args.occurred or "").strip()
+    if occurred and not bmi.valid_occurred(occurred):
+        print(f"error: --occurred must be YYYY-MM-DD or YYYY-MM; got `{occurred}`", file=sys.stderr)
+        return 2
+
     projects = split_csv_args(args.projects)
     if mtype == "project":
         if len(projects) != 1 or not bmi.ID_RE.match(projects[0]):
@@ -502,6 +562,8 @@ def cmd_propose(args: argparse.Namespace) -> int:
         "target_id": target_id,
         "type": mtype,
         "created": date.today().isoformat(),
+        "occurred": occurred,
+        "pin": "true" if args.pin else "",
         "author": author,
         "verification": ver,
         "evidence": evidence,
@@ -694,6 +756,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 raise ValueError(f"invalid target_id `{target_id}`; use lowercase letters, digits, and hyphens")
             if not author or author.lower() in GENERIC_AUTHORS:
                 raise ValueError("proposal author is missing or generic (AI/assistant/bot)")
+            occurred_raw = as_str(fields.get("occurred"))
+            if occurred_raw and not bmi.valid_occurred(occurred_raw):
+                raise ValueError(f"proposal `occurred` must be YYYY-MM-DD or YYYY-MM; got `{occurred_raw}`")
+            pin_raw = as_str(fields.get("pin")).lower()
+            if pin_raw and pin_raw not in {"true", "false"}:
+                raise ValueError(f"proposal `pin` must be `true` or `false`; got `{pin_raw}`")
 
             if args.project:
                 if mtype != "project":
@@ -724,28 +792,48 @@ def cmd_promote(args: argparse.Namespace) -> int:
             entries = bmi.load_entries(errors, warnings)
             by_id = {e.id: e for e in entries}
 
-            if target_id in by_id and not args.update:
-                print(
-                    f"error: `{target_id}` already exists in main ({by_id[target_id].path}); "
-                    "pass --update to refresh it, or choose a new ID with --supersede.",
-                    file=sys.stderr,
-                )
-                return 2
+            dest_path = target_path_for(fields, override_project=args.project or "")
+
+            if target_id in by_id:
+                existing_entry = by_id[target_id]
+                if not args.update:
+                    print(
+                        f"error: `{target_id}` already exists in main ({existing_entry.path}); "
+                        "pass --update to refresh it, or choose a new ID with --supersede.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                existing_abs = (ROOT / existing_entry.path).resolve()
+                if existing_abs != dest_path:
+                    print(
+                        f"error: `{target_id}` already exists at `{existing_entry.path}` "
+                        f"(type `{existing_entry.type}`); cannot update across different type or directory.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if existing_entry.status != "active":
+                    print(
+                        f"error: `{target_id}` is `{existing_entry.status}`; cannot silently reactivate "
+                        "via promote --update (create a new record instead).",
+                        file=sys.stderr,
+                    )
+                    return 2
 
             old_entry_path: Path | None = None
             old_entry_backup: str | None = None
             if supersede_id:
                 if supersede_id not in by_id:
                     raise ValueError(f"--supersede target `{supersede_id}` does not exist")
-                if by_id[supersede_id].status == "archived":
-                    raise ValueError(f"--supersede target `{supersede_id}` is already archived")
-                old_entry_path = ROOT / by_id[supersede_id].path
+                if by_id[supersede_id].status != "active":
+                    raise ValueError(
+                        f"--supersede target `{supersede_id}` is already `{by_id[supersede_id].status}`"
+                    )
+                old_entry_path = _assert_safe_repo_path(Path(by_id[supersede_id].path).parts)
 
             for cid in contradicts:
                 if cid not in by_id:
                     raise ValueError(f"--contradict target `{cid}` does not exist")
 
-            dest_path = target_path_for(fields, override_project=args.project or "")
             if dest_path.exists() and not args.update:
                 print(
                     f"error: destination already exists `{dest_path.relative_to(ROOT)}`; pass --update to overwrite",
@@ -756,11 +844,29 @@ def cmd_promote(args: argparse.Namespace) -> int:
             dest_backup = dest_path.read_text(encoding="utf-8") if dest_path.exists() else None
             preserved_created = ""
             preserved_verified = ""
+            preserved_occurred = ""
+            preserved_review_after = ""
+            preserved_pin = False
+            preserved_confirm: bool | None = None
             if dest_backup is not None and args.update:
                 try:
                     old_fm, _ = bmi.parse_frontmatter(dest_backup)
+                    old_status = as_str(old_fm.get("status"))
+                    if old_status and old_status != "active":
+                        print(
+                            f"error: `{target_id}` is `{old_status}`; cannot silently reactivate "
+                            "via promote --update (create a new record instead).",
+                            file=sys.stderr,
+                        )
+                        return 2
                     preserved_created = as_str(old_fm.get("created"))
                     preserved_verified = as_str(old_fm.get("verified"))
+                    preserved_occurred = as_str(old_fm.get("occurred"))
+                    preserved_review_after = as_str(old_fm.get("review_after"))
+                    preserved_pin = as_str(old_fm.get("pin")).lower() == "true"
+                    raw_confirm = old_fm.get("confirm_required")
+                    if raw_confirm is not None and str(raw_confirm).strip().lower() in {"true", "false"}:
+                        preserved_confirm = str(raw_confirm).strip().lower() == "true"
                 except ValueError:
                     pass
 
@@ -770,36 +876,41 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 today_str,
                 preserved_created=preserved_created,
                 preserved_verified=preserved_verified,
+                preserved_occurred=preserved_occurred,
+                preserved_review_after=preserved_review_after,
+                preserved_pin=preserved_pin,
+                preserved_confirm=preserved_confirm,
             )
             check_no_secrets(rendered)
 
-            created_parent = not dest_path.parent.exists()
+            created_dirs = _missing_ancestors(dest_path.parent)
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             touched_rels = [dest_path.relative_to(ROOT).as_posix()]
             if old_entry_path is not None and old_entry_path != dest_path:
                 touched_rels.append(old_entry_path.relative_to(ROOT).as_posix())
 
-            def _rollback_files(restore_index: bool = False) -> None:
+            def _rollback_files(restore_index: bool = False, unstage: bool = False) -> None:
                 if dest_backup is None:
                     dest_path.unlink(missing_ok=True)
-                    if created_parent:
+                    for d in reversed(created_dirs):
                         try:
-                            dest_path.parent.rmdir()
+                            d.rmdir()
                         except OSError:
                             pass
                 else:
                     dest_path.write_text(dest_backup, encoding="utf-8")
                 if old_entry_path is not None and old_entry_backup is not None:
                     old_entry_path.write_text(old_entry_backup, encoding="utf-8")
-                reset_paths = list(touched_rels)
-                if restore_index:
-                    reset_paths.extend(["INDEX.md", "moc"])
-                subprocess.run(
-                    ["git", "reset", "-q", "HEAD", "--", *reset_paths],
-                    cwd=str(ROOT),
-                    capture_output=True,
-                    check=False,
-                )
+                if unstage:
+                    reset_paths = list(touched_rels)
+                    if restore_index:
+                        reset_paths.extend(["INDEX.md", "moc"])
+                    subprocess.run(
+                        ["git", "reset", "-q", "HEAD", "--", *reset_paths],
+                        cwd=str(ROOT),
+                        capture_output=True,
+                        check=False,
+                    )
                 if restore_index:
                     subprocess.run(
                         [sys.executable, str(ROOT / "scripts" / "build_memory_index.py")],
@@ -833,7 +944,7 @@ def cmd_promote(args: argparse.Namespace) -> int:
                     lock_already_held=True,
                 )
                 if not res.committed:
-                    _rollback_files(restore_index=True)
+                    _rollback_files(restore_index=True, unstage=True)
                     print(res.message, file=sys.stderr)
                     print(
                         "note: commit did not complete; target file(s) rolled back and inbox proposal preserved.",
@@ -851,6 +962,23 @@ def cmd_promote(args: argparse.Namespace) -> int:
                     return res.exit_code
                 print(res.message)
             else:
+                if not args.no_index:
+                    rebuild = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts" / "build_memory_index.py")],
+                        cwd=str(ROOT),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if rebuild.returncode != 0:
+                        _rollback_files(restore_index=True)
+                        detail = (rebuild.stderr or rebuild.stdout).strip()
+                        print(f"error: index rebuild failed:\n{detail}", file=sys.stderr)
+                        print(
+                            "note: target file(s) rolled back and inbox proposal preserved.",
+                            file=sys.stderr,
+                        )
+                        return 2
                 prop_path.unlink(missing_ok=True)
 
             print(f"PROMOTED {prop_path.stem} -> {', '.join(touched_rels)} ({status_desc})")
@@ -958,6 +1086,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("--supersedes", default="", help="Existing memory ID to supersede")
     p_prop.add_argument("--contradicts", action="append", help="Conflicting memory ID(s)")
     p_prop.add_argument("--recall-hint", dest="recall_hint", default="", help="Recall hint phrase")
+    p_prop.add_argument("--occurred", default="", help="Optional event date YYYY-MM-DD or YYYY-MM")
+    p_prop.add_argument("--pin", action="store_true", help="Pin in L0 radar (`pin: true`)")
     p_prop.add_argument("--review-after", dest="review_after", default="", help="Review date YYYY-MM-DD or `never`")
     p_prop.add_argument("--source", default="chat", choices=sorted(bmi.SOURCES), help="Source kind")
     p_prop.add_argument("--source-cwd", dest="source_cwd", default="", help="Source directory for branch provenance")
@@ -990,6 +1120,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--link", "--links", dest="link", action="append", help="Add links ID")
     p_prom.add_argument("--project", "--projects", dest="project", default="", help="Override project slug (type=project)")
     p_prom.add_argument("--update", action="store_true", help="Allow updating an existing same-ID entry")
+    p_prom.add_argument("--no-index", action="store_true", help="Skip index rebuild when promoting without --commit")
     p_prom.add_argument("--commit", action="store_true", help="Commit atomically via memory-commit.sh")
     p_prom.add_argument("-m", "--message", default="", help="Commit message for --commit")
     p_prom.add_argument("--push", action="store_true", help="Push origin/main after --commit (when authorized)")
