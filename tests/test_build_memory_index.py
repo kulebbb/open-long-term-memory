@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -347,6 +348,97 @@ class MemoryIndexTestCase(unittest.TestCase):
         self.assertIn("showing top 2", limited.stdout)
         self.assertIn("profile-due", limited.stdout)
         self.assertIn("open-overdue", limited.stdout)
+
+    def test_occurred_and_pin_validation_and_journal_event_order(self) -> None:
+        self.create_project()
+        self.write_memory(
+            "journal/journal-2026-02-01-later-recorded-earlier-event.md",
+            created="2026-02-01",
+            updated="2026-02-01",
+            occurred="2026-01-05",
+            projects=["demo"],
+        )
+        self.write_memory(
+            "journal/journal-2026-01-20-later-event.md",
+            created="2026-01-20",
+            updated="2026-01-20",
+            occurred="2026-01-19",
+            projects=["demo"],
+        )
+        self.write_memory(
+            "profile/profile-month-occurred.md",
+            occurred="2026-01",
+            pin="true",
+        )
+        ok = self.run_indexer()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        journal_moc = (self.root / "moc" / "journal.md").read_text(encoding="utf-8")
+        self.assertLess(
+            journal_moc.index("journal-2026-01-20-later-event"),
+            journal_moc.index("journal-2026-02-01-later-recorded-earlier-event"),
+        )
+
+        # Invalid occurred & pin should fail validation
+        self.write_memory(
+            "journal/journal-2026-02-02-bad-meta.md",
+            occurred="2026-13-40",
+            pin="maybe",
+            projects=["demo"],
+        )
+        bad = self.run_indexer()
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("occurred must be a valid YYYY-MM-DD or YYYY-MM date", bad.stderr)
+        self.assertIn("pin must be `true` or `false`", bad.stderr)
+
+    def test_radar_and_index_caps_respect_pin_and_stats_counts_sessions(self) -> None:
+        # Create 18 global profiles (limit is 15), pinning the oldest one.
+        for i in range(18):
+            self.write_memory(
+                f"profile/profile-rule-{i:02d}.md",
+                title=f"Rule {i:02d}",
+                created="2026-01-01",
+                updated=f"2026-01-{i + 1:02d}",
+                pin="true" if i == 0 else "false",
+            )
+        # Create 22 active projects (limit is 20), pinning the oldest one.
+        for i in range(22):
+            self.write_memory(
+                f"projects/proj-{i:02d}/project-proj-{i:02d}.md",
+                body=f"Conclusion: Synthetic project proj-{i:02d}.",
+                projects=[f"proj-{i:02d}"],
+                created="2026-01-01",
+                updated=f"2026-01-{i + 1:02d}",
+                pin="true" if i == 0 else "false",
+            )
+
+        # Add a cold-archive session note under sessions/ — must never enter INDEX or radar.
+        sess_dir = self.root / "sessions" / "2026-01"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (sess_dir / "session-2026-01-15-links.md").write_text(
+            "---\nid: session-2026-01-15-links\ntype: session\ndate: 2026-01-15\nauthor: test-agent\n---\n\n"
+            "# Useful links\n\n- SecretSessionMarker https://example.com\n",
+            encoding="utf-8",
+        )
+
+        res = self.run_indexer()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        radar = (self.root / "moc" / "radar.md").read_text(encoding="utf-8")
+        index_md = (self.root / "INDEX.md").read_text(encoding="utf-8")
+        self.assertIn("Rule 00", radar)
+        self.assertIn("proj-00", radar)
+        self.assertIn("proj-00", index_md)
+        self.assertIn("(+3 more; query with memory-ctx.sh)", radar)
+        self.assertIn("(+2 more; query with memory-ctx.sh)", radar)
+        self.assertIn("(+2 more active project(s)", index_md)
+        self.assertNotIn("SecretSessionMarker", radar)
+        self.assertNotIn("SecretSessionMarker", index_md)
+
+        stats_res = self.run_indexer("--stats", "--json")
+        self.assertEqual(stats_res.returncode, 0, stats_res.stderr)
+        stats = json.loads(stats_res.stdout)
+        self.assertEqual(stats["pinned"], 2)
+        self.assertEqual(stats["sessions_archive"]["files"], 1)
+        self.assertGreater(stats["l0_budget"]["radar_chars"], 0)
 
 
 class RepositoryFixtureTest(unittest.TestCase):

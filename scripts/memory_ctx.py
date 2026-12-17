@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Lightweight startup context, progressive keyword query, stale audit, and Hook adapter.
+"""Lightweight startup context, progressive BM25 query, timeline, stale audit, stats, and Hook adapter.
 
 Usage:
   python3 scripts/memory_ctx.py [project-dir] [--sync]
-  python3 scripts/memory_ctx.py query <term...> [--all] [--sync]
+  python3 scripts/memory_ctx.py query [term...] [--all] [--type T] [--project P] [--person ID]
+                                      [--since DATE] [--until DATE] [--limit N] [--expand N]
+                                      [--snippets] [--timeline] [--include-sessions] [--sync]
   python3 scripts/memory_ctx.py stale [--limit N] [--as-of YYYY-MM-DD] [--sync]
+  python3 scripts/memory_ctx.py stats [--json] [--sync]
   python3 scripts/memory_ctx.py --hook [auto|agy|claude] [--caller-pwd <dir>]
 """
 
@@ -12,11 +15,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -28,7 +33,10 @@ OFFLINE_TTL_SECONDS = 60    # Short cache for offline status so recovery is fast
 SYNC_TIMEOUT_SECONDS = 4
 L2_EXPAND_LIMIT = 3
 L1_LIST_LIMIT = 8
+TIMELINE_DEFAULT_LIMIT = 20
 MAX_NON_GIT_ANCESTORS = 8
+BM25_K1 = 1.2
+BM25_B = 0.75
 
 SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
@@ -37,7 +45,17 @@ SECRET_PATTERNS = (
 )
 REL_PARENT_LINK_RE = re.compile(r"\]\(\.\./")
 TOKEN_SPLIT_RE = re.compile(r"[\s()（）/|,，、;；:：]+")
+WORD_RE = re.compile(r"[a-z0-9]+(?:[-'][a-z0-9]+)*|[\u4e00-\u9fff]+")
 STOP_ANCESTOR_NAMES = {"", "users", "home", "volumes", "tmp", "var", "private", "opt"}
+EN_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+    "did", "do", "does", "for", "from", "had", "has", "have", "her", "his",
+    "how", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not",
+    "of", "on", "or", "our", "out", "over", "she", "so", "than", "that", "the",
+    "their", "them", "then", "there", "these", "they", "this", "to", "too",
+    "up", "us", "was", "we", "were", "what", "when", "where", "which", "who",
+    "why", "will", "with", "would", "you", "your",
+}
 
 VERIFICATIONS = (
     "unverified",
@@ -463,6 +481,210 @@ def split_subtokens(raw_term: str) -> list[str]:
     return tokens
 
 
+def stem_en(word: str) -> str:
+    """Lightweight deterministic English suffix normalizer (zero dependencies)."""
+    w = word.lower().strip("'")
+    if len(w) <= 3 or not w.isascii() or not w.isalpha():
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("ves") and len(w) > 4:
+        return w[:-3] + "f"
+    if re.search(r"(?:ss|sh|ch|x|z)es$", w) and len(w) > 4:
+        return w[:-2]
+    if w.endswith("ing") and len(w) > 5:
+        base = w[:-3]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        return base
+    if w.endswith("ed") and len(w) > 4:
+        base = w[:-2]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        return base
+    if w.endswith("s") and not w.endswith(("ss", "us", "is")) and len(w) > 3:
+        w = w[:-1]
+    if w.endswith("e") and len(w) > 4 and w[-2] not in "aeiou":
+        # Align `bake`/`baking` -> `bak`, `upgrade`/`upgraded` -> `upgrad`.
+        return w[:-1]
+    return w
+
+
+def tokenize_text(text: str, *, drop_stopwords: bool = False) -> list[str]:
+    """Tokenize mixed English + CJK text into normalized indexable terms."""
+    if not text:
+        return []
+    tokens: list[str] = []
+    for raw in WORD_RE.findall(text.lower()):
+        if "\u4e00" <= raw[0] <= "\u9fff":
+            if len(raw) <= 2:
+                tokens.append(raw)
+            else:
+                tokens.append(raw)
+                for i in range(len(raw) - 1):
+                    tokens.append(raw[i : i + 2])
+            continue
+
+        # Keep hyphenated compounds whole and also split their parts.
+        parts = [raw] + (raw.split("-") if "-" in raw else [])
+        for part in parts:
+            cleaned = part.strip("'-")
+            if not cleaned:
+                continue
+            if len(cleaned) == 1 and not cleaned.isdigit():
+                continue
+            if drop_stopwords and cleaned in EN_STOPWORDS:
+                continue
+            tokens.append(stem_en(cleaned))
+    return tokens
+
+
+def extract_query_tokens(terms: list[str]) -> list[str]:
+    """Extract deduplicated normalized query tokens, dropping stopwords only when content terms exist."""
+    raw_blob = " ".join(terms)
+    filtered = tokenize_text(raw_blob, drop_stopwords=True)
+    chosen = filtered if filtered else tokenize_text(raw_blob, drop_stopwords=False)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for tok in chosen:
+        if tok not in seen:
+            seen.add(tok)
+            ordered.append(tok)
+    return ordered
+
+
+def load_session_entries() -> tuple[list[bmi.Entry], dict[str, tuple[str, str]]]:
+    """Load optional cold-archive session notes under `sessions/` (excluded from L0)."""
+    base = ROOT / bmi.SESSIONS_DIR
+    if not base.is_dir():
+        return [], {}
+    visible = bmi.git_visible_files()
+    entries: list[bmi.Entry] = []
+    details: dict[str, tuple[str, str]] = {}
+    seen_ids: set[str] = set()
+    for path in sorted(base.rglob("*.md")):
+        if path.is_symlink() or path.name.startswith((".", "_")):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if visible is not None and rel not in visible:
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+            fields, body = bmi.parse_frontmatter(raw)
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        sid = str(fields.get("id") or path.stem).strip()
+        if not sid or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        sdate = str(fields.get("date") or fields.get("created") or "").strip()
+        author = str(fields.get("author") or "unknown").strip()
+        entry = bmi.Entry(
+            path=rel,
+            id=sid,
+            type="session",
+            status="active",
+            created=sdate,
+            updated=str(fields.get("updated") or sdate).strip(),
+            title=bmi.title_of(body, sid),
+            summary=bmi.summary_of(body),
+            recall_hint=str(fields.get("recall_hint") or "").strip(),
+            projects=bmi.as_list(fields.get("projects")),
+            people=bmi.as_list(fields.get("people")),
+            tags=bmi.as_list(fields.get("tags")),
+            links=bmi.as_list(fields.get("links")),
+            contradicts=[],
+            repos=[],
+            supersedes=None,
+            occurred=sdate or None,
+        )
+        entries.append(entry)
+        details[sid] = (author, body.strip())
+    return entries, details
+
+
+def _date_bounds(value: str) -> tuple[str, str]:
+    """Convert YYYY-MM-DD or YYYY-MM into inclusive (low, high) YYYY-MM-DD bounds."""
+    if len(value) == 7:
+        return f"{value}-01", f"{value}-31"
+    return value, value
+
+
+def matches_date_window(entry: bmi.Entry, since: str | None, until: str | None) -> bool:
+    if not since and not until:
+        return True
+    eff = bmi.effective_date(entry)
+    if not eff:
+        return False
+    e_low, e_high = _date_bounds(eff)
+    if since:
+        s_low, _ = _date_bounds(since)
+        if e_high < s_low:
+            return False
+    if until:
+        _, u_high = _date_bounds(until)
+        if e_low > u_high:
+            return False
+    return True
+
+
+def extract_snippets(
+    body: str,
+    query_tokens: list[str],
+    raw_terms: list[str],
+    *,
+    max_snippets: int = 2,
+    max_chars: int = 160,
+) -> tuple[list[str], bool]:
+    """Pick the most relevant body lines matching query tokens or raw phrases.
+
+    Redacts secret-like patterns on the full line BEFORE truncation so keys
+    spanning the truncation boundary can never leak partially.
+    """
+    if not body or (not query_tokens and not raw_terms):
+        return [], False
+    qset = set(query_tokens)
+    has_content_terms = any(t.lower() not in EN_STOPWORDS for t in raw_terms)
+    raw_lowers: list[str] = []
+    for t in raw_terms:
+        tl = t.strip().lower()
+        if not tl:
+            continue
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in tl)
+        if not has_cjk and len(tl) < 2:
+            continue
+        if has_content_terms and tl in EN_STOPWORDS:
+            continue
+        raw_lowers.append(tl)
+    scored_lines: list[tuple[int, int, str, bool]] = []
+
+    for idx, raw_line in enumerate(body.splitlines()):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("```") or line == "---":
+            continue
+        ll = line.lower()
+        line_tokens = set(tokenize_text(line))
+        tok_hits = len(qset & line_tokens)
+        phrase_hits = sum(1 for rt in raw_lowers if rt in ll)
+        score = tok_hits * 3 + phrase_hits * 4
+        if score > 0:
+            safe_line, had_secret = redact_secrets(re.sub(r"\s+", " ", line))
+            if len(safe_line) > max_chars:
+                safe_line = safe_line[:max_chars].rstrip() + "…"
+            scored_lines.append((score, -idx, safe_line, had_secret))
+
+    scored_lines.sort(reverse=True)
+    picked: list[str] = []
+    any_secret = False
+    for _, _, text, had_s in scored_lines:
+        if text not in picked:
+            picked.append(text)
+            any_secret = any_secret or had_s
+        if len(picked) >= max_snippets:
+            break
+    return picked, any_secret
+
+
 def score_entry_for_term(entry: bmi.Entry, body_lower: str, term_lower: str) -> int:
     if not term_lower:
         return 0
@@ -492,6 +714,111 @@ def score_entry_for_term(entry: bmi.Entry, body_lower: str, term_lower: str) -> 
     if not score and term_lower in body_lower:
         score += 10
     return score
+
+
+def _compute_bm25_scores(
+    pool: list[bmi.Entry],
+    details: dict[str, tuple[str, str]],
+    clean_terms: list[str],
+    query_tokens: list[str],
+) -> tuple[dict[str, float], list[str]]:
+    """Score candidate entries via BM25 + field weighting + exact-phrase bonuses."""
+    if not pool:
+        return {}, []
+
+    meta_counts: dict[str, Counter[str]] = {}
+    body_counts: dict[str, Counter[str]] = {}
+    body_lens: dict[str, int] = {}
+    body_lowers: dict[str, str] = {}
+    df: Counter[str] = Counter()
+
+    for entry in pool:
+        _, body = details[entry.id]
+        body_lowers[entry.id] = body.lower()
+        meta_blob = " ".join(
+            [
+                entry.id.replace("-", " "),
+                entry.title,
+                entry.recall_hint,
+                entry.summary,
+                " ".join(entry.projects),
+                " ".join(entry.people),
+                " ".join(entry.tags),
+                " ".join(entry.repos),
+            ]
+        )
+        m_toks = tokenize_text(meta_blob)
+        b_toks = tokenize_text(body)
+        mc = Counter(m_toks)
+        bc = Counter(b_toks)
+        meta_counts[entry.id] = mc
+        body_counts[entry.id] = bc
+        body_lens[entry.id] = max(1, len(b_toks))
+        for tok in set(mc.keys()) | set(bc.keys()):
+            df[tok] += 1
+
+    n_docs = len(pool)
+    avgdl = sum(body_lens.values()) / max(1, n_docs)
+
+    scores: dict[str, float] = {}
+    pinned: list[str] = []
+    entry_map = {e.id: e for e in pool}
+
+    # Exact ID matches always pin first; multi-term queries rank by combined BM25 + phrase score
+    # while skipping English stopwords whenever content terms exist.
+    has_non_stop = any(t.lower() not in EN_STOPWORDS for t in clean_terms)
+    single_term_query = len(clean_terms) == 1
+    for raw_term in clean_terms:
+        tl = raw_term.lower()
+        if has_non_stop and tl in EN_STOPWORDS:
+            continue
+        phrase_hits: dict[str, int] = {}
+        for entry in pool:
+            s = score_entry_for_term(entry, body_lowers[entry.id], tl)
+            if s > 0:
+                phrase_hits[entry.id] = s
+                scores[entry.id] = scores.get(entry.id, 0.0) + float(s) * 0.6
+                if entry.id.lower() == tl and entry.id not in pinned:
+                    pinned.append(entry.id)
+        if single_term_query and phrase_hits:
+            best_id = max(
+                phrase_hits,
+                key=lambda eid: (phrase_hits[eid], entry_map[eid].updated, eid),
+            )
+            if best_id not in pinned:
+                pinned.append(best_id)
+
+    # BM25 scoring over normalized tokens (handles plurals, tenses, and CJK bigrams).
+    if query_tokens:
+        for entry in pool:
+            eid = entry.id
+            mc = meta_counts[eid]
+            bc = body_counts[eid]
+            dl = body_lens[eid]
+            matched_distinct = 0
+            bm25_sum = 0.0
+            for qtok in query_tokens:
+                doc_freq = df.get(qtok, 0)
+                if doc_freq == 0:
+                    continue
+                tf_m = mc.get(qtok, 0)
+                tf_b = bc.get(qtok, 0)
+                if tf_m == 0 and tf_b == 0:
+                    continue
+                matched_distinct += 1
+                idf = math.log((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+                if tf_b > 0:
+                    denom = tf_b + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / max(1.0, avgdl)))
+                    bm25_sum += idf * ((tf_b * (BM25_K1 + 1.0)) / denom) * 14.0
+                if tf_m > 0:
+                    # Metadata hits (title/tags/recall_hint/anchors) carry stronger precision weight.
+                    bm25_sum += idf * (1.0 + math.log(1.0 + tf_m)) * 22.0
+
+            if matched_distinct > 0:
+                coverage_bonus = 25.0 * (matched_distinct - 1) if len(query_tokens) >= 2 else 0.0
+                scores[eid] = scores.get(eid, 0.0) + bm25_sum + coverage_bonus
+
+    return scores, pinned
 
 
 def format_relations(entry: bmi.Entry, by_id: dict[str, bmi.Entry]) -> list[str]:
@@ -526,10 +853,66 @@ def format_relations(entry: bmi.Entry, by_id: dict[str, bmi.Entry]) -> list[str]
     return rel_lines
 
 
-def run_query(terms: list[str], include_all: bool = False, force_sync: bool = False) -> int:
+def _parse_filter_types(raw_types: list[str] | None) -> set[str]:
+    result: set[str] = set()
+    if not raw_types:
+        return result
+    for raw in raw_types:
+        for part in raw.split(","):
+            t = part.strip().lower()
+            if t:
+                result.add(t)
+    return result
+
+
+def run_query(
+    terms: list[str],
+    include_all: bool = False,
+    force_sync: bool = False,
+    *,
+    types_filter: list[str] | None = None,
+    project_filter: str | None = None,
+    person_filter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int | None = None,
+    expand_limit: int = L2_EXPAND_LIMIT,
+    show_snippets: bool = False,
+    timeline: bool = False,
+    include_sessions: bool = False,
+) -> int:
     clean_terms = [t.strip() for t in terms if t.strip()]
-    if not clean_terms:
-        print("usage: memory-ctx.sh query <term...>", file=sys.stderr)
+    wanted_types = _parse_filter_types(types_filter)
+    allowed_types = bmi.TYPES | {"session"}
+    bad_types = wanted_types - allowed_types
+    if bad_types:
+        print(
+            f"error: unknown --type value(s): {', '.join(sorted(bad_types))} "
+            f"(expected subset of {sorted(allowed_types)})",
+            file=sys.stderr,
+        )
+        return 2
+    if "session" in wanted_types:
+        include_sessions = True
+    if since and not bmi.valid_occurred(since):
+        print(f"error: --since must be YYYY-MM-DD or YYYY-MM; got `{since}`", file=sys.stderr)
+        return 2
+    if until and not bmi.valid_occurred(until):
+        print(f"error: --until must be YYYY-MM-DD or YYYY-MM; got `{until}`", file=sys.stderr)
+        return 2
+    if limit is not None and limit <= 0:
+        print("error: --limit must be a positive integer", file=sys.stderr)
+        return 2
+    if expand_limit < 0:
+        print("error: --expand must be a non-negative integer", file=sys.stderr)
+        return 2
+
+    has_filters = any([wanted_types, project_filter, person_filter, since, until, timeline])
+    if not clean_terms and not has_filters:
+        print(
+            "usage: memory-ctx.sh query [term...] [--type T] [--project P] [--since DATE] [--timeline]",
+            file=sys.stderr,
+        )
         return 2
 
     sync_line = sync_status(force=force_sync)
@@ -541,86 +924,51 @@ def run_query(terms: list[str], include_all: bool = False, force_sync: bool = Fa
 
     pool = [e for e in entries if e.id and (include_all or e.status == "active")]
     details: dict[str, tuple[str, str]] = {}
-    body_lowers: dict[str, str] = {}
     for entry in pool:
-        author, body = read_entry_detail(entry)
-        details[entry.id] = (author, body)
-        body_lowers[entry.id] = body.lower()
+        details[entry.id] = read_entry_detail(entry)
 
-    total_scores: dict[str, int] = {}
-    pinned: list[str] = []
+    session_entries: list[bmi.Entry] = []
+    if include_sessions:
+        session_entries, session_details = load_session_entries()
+        for se in session_entries:
+            if se.id not in by_id:
+                by_id[se.id] = se
+                by_id_lower[se.id.lower()] = se
+                pool.append(se)
+                details[se.id] = session_details[se.id]
 
-    for raw_term in clean_terms:
-        tl = raw_term.lower()
-        phrase_hits: dict[str, int] = {}
-        for entry in pool:
-            s = score_entry_for_term(entry, body_lowers[entry.id], tl)
-            if s > 0:
-                phrase_hits[entry.id] = s
-
-        if phrase_hits:
-            for eid, s in phrase_hits.items():
-                total_scores[eid] = total_scores.get(eid, 0) + s
-            best_id = max(
-                phrase_hits,
-                key=lambda eid: (phrase_hits[eid], by_id[eid].updated, eid),
-            )
-            if best_id not in pinned:
-                pinned.append(best_id)
+    # Apply structural & date-window filters before scoring.
+    proj_lower = project_filter.strip().lower() if project_filter else ""
+    person_lower = person_filter.strip().lower() if person_filter else ""
+    filtered_pool: list[bmi.Entry] = []
+    for entry in pool:
+        if wanted_types and entry.type not in wanted_types:
             continue
-
-        # Fall back to subtoken scoring for compound phrases (e.g. "sample-app auth").
-        subtokens = split_subtokens(raw_term)
-        if len(subtokens) <= 1 and subtokens:
-            sub_tl = subtokens[0]
-            if sub_tl != tl:
-                for entry in pool:
-                    s = score_entry_for_term(entry, body_lowers[entry.id], sub_tl)
-                    if s > 0:
-                        total_scores[entry.id] = total_scores.get(entry.id, 0) + s
+        if proj_lower and proj_lower not in {p.lower() for p in entry.projects}:
             continue
-
-        sub_scores: dict[str, int] = {}
-        sub_counts: dict[str, int] = {}
-        best_per_sub: dict[str, str] = {}
-        for sub in subtokens:
-            best_sub_tuple: tuple[int, str, str] | None = None
-            for entry in pool:
-                s = score_entry_for_term(entry, body_lowers[entry.id], sub)
-                if s > 0:
-                    sub_scores[entry.id] = sub_scores.get(entry.id, 0) + s
-                    sub_counts[entry.id] = sub_counts.get(entry.id, 0) + 1
-                    cand = (s, entry.updated, entry.id)
-                    if best_sub_tuple is None or cand > best_sub_tuple:
-                        best_sub_tuple = cand
-            if best_sub_tuple is not None:
-                best_per_sub[sub] = best_sub_tuple[2]
-
-        if not sub_scores:
+        if person_lower and person_lower not in {p.lower() for p in entry.people} and entry.id.lower() != person_lower:
             continue
+        if not matches_date_window(entry, since, until):
+            continue
+        filtered_pool.append(entry)
 
-        max_matched = max(sub_counts.values())
-        if max_matched >= 2:
-            # Prefer records matching multiple subtokens to keep results focused.
-            qualified = {eid for eid, cnt in sub_counts.items() if cnt >= 2}
-            for eid in qualified:
-                bonus = 50 * (sub_counts[eid] - 1)
-                total_scores[eid] = total_scores.get(eid, 0) + sub_scores[eid] + bonus
-            best_id = max(
-                qualified,
-                key=lambda eid: (sub_counts[eid], sub_scores[eid], by_id[eid].updated, eid),
-            )
-            if best_id not in pinned:
-                pinned.append(best_id)
-        else:
-            for eid, s in sub_scores.items():
-                total_scores[eid] = total_scores.get(eid, 0) + s
-            for sub in subtokens:
-                bid = best_per_sub.get(sub)
-                if bid and bid not in pinned:
-                    pinned.append(bid)
-
-    print(f"[MEMORY {sync_line}] Query: {' '.join(clean_terms)}")
+    query_tokens = extract_query_tokens(clean_terms)
+    filter_parts: list[str] = []
+    if wanted_types:
+        filter_parts.append(f"type={','.join(sorted(wanted_types))}")
+    if project_filter:
+        filter_parts.append(f"project={project_filter}")
+    if person_filter:
+        filter_parts.append(f"person={person_filter}")
+    if since or until:
+        filter_parts.append(f"date={since or '*'}..{until or '*'}")
+    if timeline:
+        filter_parts.append("timeline")
+    if include_sessions:
+        filter_parts.append("+sessions")
+    q_label = " ".join(clean_terms) if clean_terms else "(filter-only)"
+    f_suffix = f" [{' | '.join(filter_parts)}]" if filter_parts else ""
+    print(f"[MEMORY {sync_line}] Query: {q_label}{f_suffix}")
 
     inactive_exact: list[bmi.Entry] = []
     if not include_all:
@@ -629,33 +977,95 @@ def run_query(terms: list[str], include_all: bool = False, force_sync: bool = Fa
             if hit_inactive and hit_inactive.status != "active" and hit_inactive not in inactive_exact:
                 inactive_exact.append(hit_inactive)
 
-    if not total_scores:
+    entry_map = {e.id: e for e in filtered_pool}
+    if clean_terms:
+        total_scores, pinned = _compute_bm25_scores(filtered_pool, details, clean_terms, query_tokens)
+        ranked_ids = sorted(
+            total_scores,
+            key=lambda eid: (
+                total_scores[eid],
+                bmi.effective_date(entry_map[eid]),
+                entry_map[eid].updated,
+                eid,
+            ),
+            reverse=True,
+        )
+        ordered_ids = [eid for eid in pinned if eid in entry_map and eid in total_scores] + [
+            eid for eid in ranked_ids if eid not in pinned
+        ]
+    else:
+        ordered_ids = [
+            e.id
+            for e in sorted(
+                filtered_pool,
+                key=lambda item: (bmi.effective_date(item), item.updated, item.id),
+                reverse=True,
+            )
+        ]
+
+    if not ordered_ids:
         if inactive_exact:
             for item in inactive_exact:
                 print(
                     f"Note: `{item.id}` is `{item.status}` ({item.summary}); pass `--all` to expand historical records."
                 )
             return 0
-        print("No matching durable memory found (do not invent facts; pass `--all` to include superseded/archived history).")
+        print(
+            "No matching durable memory found (do not invent facts; pass `--all` to include superseded/archived history)."
+        )
+        if not include_sessions:
+            sess_stats = bmi.collect_session_archive_stats()
+            if sess_stats["files"] > 0:
+                print(
+                    f"Tip: {sess_stats['files']} cold-archive session note(s) exist under `sessions/`; "
+                    "re-run with `--include-sessions` to search past assistant outputs."
+                )
         return 0
 
-    entry_map = {e.id: e for e in pool}
-    ranked_ids = sorted(
-        total_scores,
-        key=lambda eid: (total_scores[eid], entry_map[eid].updated, entry_map[eid].created, eid),
-        reverse=True,
-    )
-    ordered_ids = [eid for eid in pinned if eid in entry_map] + [
-        eid for eid in ranked_ids if eid not in pinned
-    ]
+    secret_warned = False
+
+    if timeline:
+        # Chronological ascending timeline view (effective_date: occurred or created).
+        effective_limit = limit if limit is not None else TIMELINE_DEFAULT_LIMIT
+        chron_ids = sorted(
+            ordered_ids,
+            key=lambda eid: (bmi.effective_date(entry_map[eid]), entry_map[eid].created, eid),
+        )
+        shown_ids = chron_ids[:effective_limit]
+        for eid in shown_ids:
+            entry = entry_map[eid]
+            eff = bmi.effective_date(entry) or "unknown-date"
+            date_note = (
+                f"{eff} (recorded:{entry.created})"
+                if entry.occurred and entry.created and entry.occurred != entry.created
+                else eff
+            )
+            badge = "session / cold-archive" if entry.type == "session" else f"{entry.type}, {entry.status}"
+            safe_sum, had_s = redact_secrets(entry.summary)
+            secret_warned = secret_warned or had_s
+            print(f"- [{date_note}] {entry.id} ({badge}) `{entry.path}` — {safe_sum}")
+            if clean_terms:
+                _, body = details[eid]
+                snips, had_sn = extract_snippets(body, query_tokens, clean_terms, max_snippets=2)
+                secret_warned = secret_warned or had_sn
+                for safe_snip in snips:
+                    print(f"    | {safe_snip}")
+        if len(chron_ids) > len(shown_ids):
+            print(
+                f"({len(chron_ids)} total match(es), showing earliest {len(shown_ids)}; pass `--limit N` for more)"
+            )
+        else:
+            print(f"({len(chron_ids)} total match(es) in chronological order)")
+        if secret_warned:
+            print("warning: secret-like string detected and redacted; inspect and clean the source file.", file=sys.stderr)
+        return 0
 
     exact_ids = {t.lower() for t in clean_terms}
-    if len(ordered_ids) <= L2_EXPAND_LIMIT:
+    if len(ordered_ids) <= expand_limit:
         expand_ids = ordered_ids
     else:
-        expand_ids = [eid for eid in ordered_ids if eid.lower() in exact_ids][:L2_EXPAND_LIMIT]
+        expand_ids = [eid for eid in ordered_ids if eid.lower() in exact_ids][:expand_limit]
 
-    secret_warned = False
     if expand_ids:
         for idx, eid in enumerate(expand_ids):
             entry = entry_map[eid]
@@ -664,33 +1074,51 @@ def run_query(terms: list[str], include_all: bool = False, force_sync: bool = Fa
             secret_warned = secret_warned or had_secret
             if idx > 0:
                 print("")
+            occ_part = f" / occurred:{entry.occurred}" if entry.occurred and entry.type != "session" else ""
+            type_badge = "session / cold-archive" if entry.type == "session" else f"{entry.type} / {entry.status}"
             print(
-                f"=== [{entry.id}] ({entry.type} / {entry.status} / updated:{entry.updated} / author:{author}) `{entry.path}` ==="
+                f"=== [{entry.id}] ({type_badge}{occ_part} / updated:{entry.updated} / author:{author}) `{entry.path}` ==="
             )
             print(safe_body)
-            for rline in format_relations(entry, by_id):
-                safe_r, had_s = redact_secrets(rline)
-                secret_warned = secret_warned or had_s
-                print(safe_r)
+            if entry.type != "session":
+                for rline in format_relations(entry, by_id):
+                    safe_r, had_s = redact_secrets(rline)
+                    secret_warned = secret_warned or had_s
+                    print(safe_r)
 
     remaining = [eid for eid in ordered_ids if eid not in expand_ids]
     if remaining:
         if expand_ids:
             print("\n--- Additional candidates (L1 summaries) ---")
-        shown = remaining[:L1_LIST_LIMIT]
+        list_limit = limit if limit is not None else L1_LIST_LIMIT
+        shown = remaining[:list_limit]
         for eid in shown:
             entry = entry_map[eid]
             safe_sum, had_s = redact_secrets(entry.summary)
             secret_warned = secret_warned or had_s
-            has_conflict = bool(entry.contradicts) or any(
-                entry.id in other.contradicts for other in by_id.values()
+            has_conflict = entry.type != "session" and (
+                bool(entry.contradicts)
+                or any(entry.id in other.contradicts for other in by_id.values())
             )
             conflict_flag = " [!has-contradiction]" if has_conflict else ""
+            occ_str = f", occurred:{entry.occurred}" if entry.occurred and entry.type != "session" else ""
+            badge = "session, cold-archive" if entry.type == "session" else f"{entry.type}, {entry.status}"
             print(
-                f"- {entry.id} [{entry.type}, {entry.status}, updated:{entry.updated}] `{entry.path}`{conflict_flag} — {safe_sum}"
+                f"- {entry.id} [{badge}{occ_str}, updated:{entry.updated}] `{entry.path}`{conflict_flag} — {safe_sum}"
             )
+            if clean_terms:
+                _, body = details[eid]
+                max_sn = 2 if show_snippets else 1
+                snips, had_sn = extract_snippets(body, query_tokens, clean_terms, max_snippets=max_sn)
+                secret_warned = secret_warned or had_sn
+                sum_lower = entry.summary.lower()
+                for safe_snip in snips:
+                    if not show_snippets and safe_snip.lower()[:40] in sum_lower:
+                        continue
+                    print(f"    | {safe_snip}")
         print(
-            f"({len(ordered_ids)} total match(es); expand a specific entry with: memory-ctx.sh query <exact-id>)"
+            f"({len(ordered_ids)} total match(es); expand a specific entry with: memory-ctx.sh query <exact-id>, "
+            "or pass `--limit N` / `--timeline`)"
         )
 
     for item in inactive_exact:
@@ -698,6 +1126,30 @@ def run_query(terms: list[str], include_all: bool = False, force_sync: bool = Fa
 
     if secret_warned:
         print("warning: secret-like string detected and redacted; inspect and clean the source file.", file=sys.stderr)
+    return 0
+
+
+def run_stats(as_json: bool = False, force_sync: bool = False) -> int:
+    """Print read-only repository size, L0 budget, cold-archive, and scan latency stats."""
+    t0 = time.monotonic()
+    sync_line = sync_status(force=force_sync)
+    errors: list[str] = []
+    warnings: list[str] = []
+    entries = bmi.load_entries(errors, warnings)
+    bmi.validate_relations(entries, errors, warnings)
+    if errors:
+        print(f"[MEMORY {sync_line}] error: validation failed; cannot compute stats:", file=sys.stderr)
+        for err in errors[:5]:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+    stats = bmi.collect_stats(entries)
+    stats["scan_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+    stats["sync"] = sync_line
+    if as_json:
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+    else:
+        print(f"[MEMORY {sync_line}] Repository stats ({stats['scan_ms']} ms)")
+        print(bmi.format_stats_report(stats))
     return 0
 
 
@@ -793,13 +1245,51 @@ def main(argv: list[str] | None = None) -> int:
     if args_list and args_list[0] == "query":
         q_parser = argparse.ArgumentParser(
             prog="memory-ctx.sh query",
-            description="Progressive keyword lookup against durable memory",
+            description="Progressive BM25 & timeline lookup against durable memory",
         )
-        q_parser.add_argument("terms", nargs="+", help="Search terms or exact memory ID")
+        q_parser.add_argument("terms", nargs="*", help="Search terms or exact memory ID (optional with filters)")
         q_parser.add_argument("--all", action="store_true", help="Include superseded and archived records")
+        q_parser.add_argument("--type", action="append", dest="types", help="Filter by type (repeatable or comma-separated)")
+        q_parser.add_argument("--project", default=None, help="Filter by project slug")
+        q_parser.add_argument("--person", default=None, help="Filter by person ID")
+        q_parser.add_argument("--since", metavar="DATE", default=None, help="Lower event-date bound (YYYY-MM-DD or YYYY-MM)")
+        q_parser.add_argument("--until", metavar="DATE", default=None, help="Upper event-date bound (YYYY-MM-DD or YYYY-MM)")
+        q_parser.add_argument("--limit", type=int, default=None, help="Maximum L1/timeline rows to display")
+        q_parser.add_argument("--expand", type=int, default=L2_EXPAND_LIMIT, help="Max auto-expanded L2 hits (default 3)")
+        q_parser.add_argument("--snippets", action="store_true", help="Show matching context lines for L1 candidates")
+        q_parser.add_argument("--timeline", action="store_true", help="Display matches in ascending event-date order")
+        q_parser.add_argument(
+            "--include-sessions",
+            action="store_true",
+            help="Also search optional cold-archive notes under sessions/",
+        )
         q_parser.add_argument("--sync", action="store_true", help="Bypass cache and sync immediately")
         q_args = q_parser.parse_intermixed_args(args_list[1:])
-        return run_query(q_args.terms, include_all=q_args.all, force_sync=q_args.sync)
+        return run_query(
+            q_args.terms,
+            include_all=q_args.all,
+            force_sync=q_args.sync,
+            types_filter=q_args.types,
+            project_filter=q_args.project,
+            person_filter=q_args.person,
+            since=q_args.since,
+            until=q_args.until,
+            limit=q_args.limit,
+            expand_limit=q_args.expand,
+            show_snippets=q_args.snippets,
+            timeline=q_args.timeline,
+            include_sessions=q_args.include_sessions,
+        )
+
+    if args_list and args_list[0] == "stats":
+        st_parser = argparse.ArgumentParser(
+            prog="memory-ctx.sh stats",
+            description="Read-only repository size, L0 budget, and cold-archive stats",
+        )
+        st_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+        st_parser.add_argument("--sync", action="store_true", help="Bypass cache and sync immediately")
+        st_args = st_parser.parse_args(args_list[1:])
+        return run_stats(as_json=st_args.json, force_sync=st_args.sync)
 
     if args_list and args_list[0] == "stale":
         s_parser = argparse.ArgumentParser(

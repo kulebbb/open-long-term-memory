@@ -14,6 +14,7 @@ Usage:
   python3 scripts/build_memory_index.py --strict
   python3 scripts/build_memory_index.py --suggest-links <id>
   python3 scripts/build_memory_index.py --stale [--limit N] [--as-of YYYY-MM-DD]
+  python3 scripts/build_memory_index.py --stats [--json]
 
 In addition to validating entries, the script creates one aggregation page per
 project at `moc/project-<slug>.md` and a compact trigger list at `moc/radar.md`.
@@ -24,6 +25,7 @@ Exit codes: 0 success; 2 validation failure or stale index.
 from __future__ import annotations
 
 import argparse
+import json
 import posixpath
 import re
 import subprocess
@@ -34,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTENT_DIRS = ("profile", "people", "projects", "decisions", "journal", "open-loops")
+SESSIONS_DIR = "sessions"
 TYPES = {"profile", "person", "project", "decision", "journal", "open-loop"}
 STATUSES = {"active", "superseded", "archived"}
 # These types need a project or person anchor; otherwise they go to unfiled.
@@ -45,6 +48,7 @@ BLOCK_RE = re.compile(r"(?m)^<!-- moc:begin -->\n(.*?)^<!-- moc:end -->", re.S)
 
 ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 # Directory -> expected type. Every projects/<slug>/ file is a project.
 DIR_TYPES = {
     "profile": "profile",
@@ -63,6 +67,10 @@ LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SUMMARY_LIMIT = 80
 RECENT_DECISIONS = 10
 SUGGEST_LIMIT = 5
+RADAR_PEOPLE_LIMIT = 15
+RADAR_PROJECTS_LIMIT = 20
+RADAR_TOPICS_LIMIT = 15
+INDEX_PROJECTS_LIMIT = 20
 STALE_OPEN_LOOP_DAYS = 21
 STALE_TEMP_DECISION_DAYS = 30
 STALE_JOURNAL_DAYS = 45
@@ -186,6 +194,8 @@ class Entry:
     supersedes: str | None
     verified: str | None = None
     review_after: str | None = None
+    occurred: str | None = None
+    pin: bool = False
 
 
 @dataclass
@@ -227,6 +237,24 @@ def valid_date(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def valid_occurred(value: str) -> bool:
+    """Validate an event date in YYYY-MM-DD or YYYY-MM format."""
+    if valid_date(value):
+        return True
+    if YEAR_MONTH_RE.match(value):
+        try:
+            date.fromisoformat(f"{value}-01")
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def effective_date(entry: Entry) -> str:
+    """Return the event date (`occurred`) when declared, otherwise `created`."""
+    return entry.occurred or entry.created
 
 
 def unquote(value: str) -> str:
@@ -515,6 +543,27 @@ def load_entries(errors: list[str], warnings: list[str]) -> list[Entry]:
                 )
                 review_after = None
 
+            raw_occurred = fields.get("occurred")
+            occurred = str(raw_occurred).strip() if raw_occurred is not None else None
+            if occurred == "":
+                occurred = None
+            if occurred is not None and not valid_occurred(occurred):
+                errors.append(
+                    f"{rel}: occurred must be a valid YYYY-MM-DD or YYYY-MM date; got `{occurred}`"
+                )
+                occurred = None
+
+            raw_pin = fields.get("pin")
+            pin = False
+            if raw_pin is not None:
+                pin_norm = str(raw_pin).strip().lower()
+                if pin_norm == "true":
+                    pin = True
+                elif pin_norm in {"false", ""}:
+                    pin = False
+                else:
+                    errors.append(f"{rel}: pin must be `true` or `false`; got `{raw_pin}`")
+
             supersedes = fields.get("supersedes")
             supersedes = str(supersedes) if supersedes else None
             repos = as_list(fields.get("repos"))
@@ -544,6 +593,8 @@ def load_entries(errors: list[str], warnings: list[str]) -> list[Entry]:
                     supersedes=supersedes,
                     verified=verified,
                     review_after=review_after,
+                    occurred=occurred,
+                    pin=pin,
                 )
             )
     if skipped_ignored:
@@ -612,10 +663,13 @@ def unfiled(entries: list[Entry]) -> list[Entry]:
     ]
 
 
-def sort_entries(entries: list[Entry]) -> list[Entry]:
-    """Sort by created descending, then ID ascending, for stable output."""
+def sort_entries(entries: list[Entry], *, by_event_date: bool = False) -> list[Entry]:
+    """Sort by date descending (occurred/created), then ID ascending, for stable output."""
     ordered = sorted(entries, key=lambda entry: entry.id)
-    ordered.sort(key=lambda entry: entry.created, reverse=True)
+    if by_event_date:
+        ordered.sort(key=lambda entry: (effective_date(entry), entry.created), reverse=True)
+    else:
+        ordered.sort(key=lambda entry: entry.created, reverse=True)
     return ordered
 
 
@@ -750,7 +804,10 @@ def project_page_block(
 
     section_types = {type_key for type_key, _ in PROJECT_SECTIONS}
     for type_key, label in PROJECT_SECTIONS:
-        rows = sort_entries([entry for entry in visible if entry.type == type_key])
+        rows = sort_entries(
+            [entry for entry in visible if entry.type == type_key],
+            by_event_date=(type_key == "journal"),
+        )
         if not rows:
             continue
         lines.append("")
@@ -772,49 +829,85 @@ def project_page_block(
     return "\n".join(lines) + "\n"
 
 
-def radar_block(entries: list[Entry], groups: dict[str, list[Entry]]) -> str:
-    """Render a compact 3-line trigger list for startup context and on-demand lookup."""
-    active_people = sorted(
-        [entry for entry in entries if entry.type == "person" and entry.status == "active"],
-        key=lambda item: item.id,
-    )
+def _format_radar_line(prefix: str, labels: list[str], limit: int) -> str:
+    if not labels:
+        return f"- {prefix}: (none)"
+    shown = labels[:limit]
+    extra = len(labels) - len(shown)
+    body = " | ".join(shown)
+    if extra > 0:
+        body += f" | (+{extra} more; query with memory-ctx.sh)"
+    return f"- {prefix}: {body}"
+
+
+def radar_block(
+    entries: list[Entry],
+    groups: dict[str, list[Entry]],
+    *,
+    people_limit: int = RADAR_PEOPLE_LIMIT,
+    projects_limit: int = RADAR_PROJECTS_LIMIT,
+    topics_limit: int = RADAR_TOPICS_LIMIT,
+) -> str:
+    """Render a bounded 3-line trigger list for startup context and on-demand lookup.
+
+    Pinned records (`pin: true`) always sort first; remaining records are ordered
+    by recency so large repositories stay within a predictable L0 token budget.
+    """
+    active_people = [entry for entry in entries if entry.type == "person" and entry.status == "active"]
+    if len(active_people) > people_limit or any(entry.pin for entry in active_people):
+        active_people.sort(key=lambda item: item.id)
+        active_people.sort(key=lambda item: (item.pin, item.updated), reverse=True)
+    else:
+        active_people.sort(key=lambda item: item.id)
     people_labels = [entry.title for entry in active_people]
 
-    project_labels: list[str] = []
+    project_records: list[tuple[bool, str, int, str, str]] = []
     for slug in sorted(groups):
+        members = groups[slug]
+        active_members = [entry for entry in members if entry.status == "active"]
         own = [
             entry
-            for entry in groups[slug]
-            if entry.status == "active"
-            and entry.type == "project"
-            and entry.path.startswith(f"projects/{slug}/")
+            for entry in active_members
+            if entry.type == "project" and entry.path.startswith(f"projects/{slug}/")
         ]
         primary = next((item for item in own if item.id == f"project-{slug}"), None)
         if primary is None and own:
             primary = sort_entries(own)[0]
         if primary is None:
-            project_labels.append(slug)
+            label = slug
+            is_pinned = False
         elif slug.lower() in primary.title.lower():
-            project_labels.append(primary.title)
+            label = primary.title
+            is_pinned = primary.pin
         else:
-            project_labels.append(f"{slug} ({primary.title})")
+            label = f"{slug} ({primary.title})"
+            is_pinned = primary.pin
+        latest_updated = max((m.updated for m in active_members if m.updated), default="")
+        project_records.append((is_pinned, latest_updated, len(active_members), slug, label))
+
+    if len(project_records) > projects_limit or any(rec[0] for rec in project_records):
+        project_records.sort(key=lambda rec: rec[3])
+        project_records.sort(key=lambda rec: (rec[0], rec[1], rec[2]), reverse=True)
+    project_labels = [rec[4] for rec in project_records]
 
     # Profiles anchored to exactly one project load with that project page;
     # unanchored or cross-project profiles appear in the global topic radar.
-    topic_profiles = sorted(
-        [
-            entry
-            for entry in entries
-            if entry.type == "profile" and entry.status == "active" and len(entry.projects) != 1
-        ],
-        key=lambda item: item.id,
-    )
+    topic_profiles = [
+        entry
+        for entry in entries
+        if entry.type == "profile" and entry.status == "active" and len(entry.projects) != 1
+    ]
+    if len(topic_profiles) > topics_limit or any(entry.pin for entry in topic_profiles):
+        topic_profiles.sort(key=lambda item: item.id)
+        topic_profiles.sort(key=lambda item: (item.pin, item.updated), reverse=True)
+    else:
+        topic_profiles.sort(key=lambda item: item.id)
     topic_labels = [entry.title for entry in topic_profiles]
 
     lines = [
-        f"- People: {' | '.join(people_labels) if people_labels else '(none)'}",
-        f"- Projects: {' | '.join(project_labels) if project_labels else '(none)'}",
-        f"- Topics: {' | '.join(topic_labels) if topic_labels else '(none)'}",
+        _format_radar_line("People", people_labels, people_limit),
+        _format_radar_line("Projects", project_labels, projects_limit),
+        _format_radar_line("Topics", topic_labels, topics_limit),
     ]
     return "\n".join(lines) + "\n"
 
@@ -823,9 +916,14 @@ def build_blocks(entries: list[Entry]) -> dict[str, str]:
     active = [entry for entry in entries if entry.status == "active"]
     blocks: dict[str, str] = {}
 
-    def moc_rows(entry_type: str, statuses: tuple[str, ...] = ("active",), with_status: bool = False) -> list[tuple]:
+    def moc_rows(
+        entry_type: str,
+        statuses: tuple[str, ...] = ("active",),
+        with_status: bool = False,
+        by_event_date: bool = False,
+    ) -> list[tuple]:
         selected = [item for item in entries if item.type == entry_type and item.status in statuses]
-        ordered = sort_entries(selected)
+        ordered = sort_entries(selected, by_event_date=by_event_date)
         if with_status:
             return [(entry.id, entry.status, entry.summary, entry.path) for entry in ordered]
         return [(entry.id, entry.summary, entry.path) for entry in ordered]
@@ -842,7 +940,9 @@ def build_blocks(entries: list[Entry]) -> dict[str, str]:
     # Decisions and journal notes keep history and expose status.
     history = ("active", "superseded")
     blocks["moc/decisions.md"] = render_table(moc_rows("decision", history, with_status=True), with_status=True)
-    blocks["moc/journal.md"] = render_table(moc_rows("journal", history, with_status=True), with_status=True)
+    blocks["moc/journal.md"] = render_table(
+        moc_rows("journal", history, with_status=True, by_event_date=True), with_status=True
+    )
     blocks["moc/unfiled.md"] = render_table(
         [(entry.id, entry.summary, entry.path) for entry in sort_entries(unfiled(entries))]
     )
@@ -868,7 +968,30 @@ def build_blocks(entries: list[Entry]) -> dict[str, str]:
     lines.append("")
     lines.append("## Active projects")
     if groups:
-        for slug, members in groups.items():
+        def _project_primary_pinned(slug_key: str) -> bool:
+            active_own = [
+                e
+                for e in groups[slug_key]
+                if e.status == "active" and e.type == "project" and e.path.startswith(f"projects/{slug_key}/")
+            ]
+            primary_p = next((item for item in active_own if item.id == f"project-{slug_key}"), None)
+            if primary_p is None and active_own:
+                primary_p = sort_entries(active_own)[0]
+            return bool(primary_p and primary_p.pin)
+
+        project_slugs = sorted(groups.keys())
+        if len(project_slugs) > INDEX_PROJECTS_LIMIT or any(_project_primary_pinned(s) for s in project_slugs):
+            project_slugs.sort(
+                key=lambda s: (
+                    _project_primary_pinned(s),
+                    max((m.updated for m in groups[s] if m.status == "active" and m.updated), default=""),
+                    len([m for m in groups[s] if m.status == "active"]),
+                ),
+                reverse=True,
+            )
+        shown_slugs = project_slugs[:INDEX_PROJECTS_LIMIT]
+        for slug in shown_slugs:
+            members = groups[slug]
             own = [
                 entry
                 for entry in members
@@ -885,6 +1008,11 @@ def build_blocks(entries: list[Entry]) -> dict[str, str]:
                 lines.append(
                     f"- [{slug}]({page}) — no project file; {fact_count} active fact(s) in the directory"
                 )
+        hidden_projects = len(project_slugs) - len(shown_slugs)
+        if hidden_projects > 0:
+            lines.append(
+                f"- (+{hidden_projects} more active project(s); query with `sh scripts/memory-ctx.sh query <slug>`)"
+            )
     else:
         lines.append("- (none)")
     lines.append("")
@@ -1206,6 +1334,108 @@ def format_stale_report(
     return "\n".join(lines)
 
 
+def estimate_tokens(text: str) -> int:
+    """Rough dependency-free token estimate (handles mixed ASCII + CJK text)."""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return cjk + (other + 3) // 4
+
+
+def collect_session_archive_stats() -> dict[str, int]:
+    """Count cold-archive session notes under `sessions/` without indexing them into L0."""
+    base = ROOT / SESSIONS_DIR
+    if not base.is_dir():
+        return {"files": 0, "bytes": 0}
+    visible = git_visible_files()
+    count = 0
+    total_bytes = 0
+    for path in sorted(base.rglob("*.md")):
+        if path.is_symlink() or path.name.startswith((".", "_")):
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if visible is not None and rel not in visible:
+            continue
+        try:
+            total_bytes += path.stat().st_size
+            count += 1
+        except OSError:
+            continue
+    return {"files": count, "bytes": total_bytes}
+
+
+def collect_stats(entries: list[Entry]) -> dict[str, object]:
+    """Collect read-only repository size, L0 budget, relation, and cold-archive metrics."""
+    by_type = {t: 0 for t in sorted(TYPES)}
+    by_status = {s: 0 for s in sorted(STATUSES)}
+    with_occurred = 0
+    pinned = 0
+    supersedes_cnt = 0
+    contradicts_cnt = 0
+    links_cnt = 0
+    for entry in entries:
+        if entry.type in by_type:
+            by_type[entry.type] += 1
+        if entry.status in by_status:
+            by_status[entry.status] += 1
+        if entry.occurred:
+            with_occurred += 1
+        if entry.pin:
+            pinned += 1
+        if entry.supersedes:
+            supersedes_cnt += 1
+        contradicts_cnt += len(entry.contradicts)
+        links_cnt += len(entry.links)
+
+    groups = project_groups(entries)
+    blocks = build_blocks(entries)
+    radar_text = blocks.get("moc/radar.md", "")
+    index_text = blocks.get("INDEX.md", "")
+    sessions_stats = collect_session_archive_stats()
+
+    return {
+        "total_entries": len(entries),
+        "by_type": by_type,
+        "by_status": by_status,
+        "active_projects": len(groups),
+        "unfiled_active": len(unfiled(entries)),
+        "with_occurred": with_occurred,
+        "pinned": pinned,
+        "relations": {
+            "supersedes": supersedes_cnt,
+            "contradicts": contradicts_cnt,
+            "links": links_cnt,
+        },
+        "l0_budget": {
+            "radar_chars": len(radar_text),
+            "radar_est_tokens": estimate_tokens(radar_text),
+            "index_chars": len(index_text),
+            "index_est_tokens": estimate_tokens(index_text),
+        },
+        "sessions_archive": sessions_stats,
+    }
+
+
+def format_stats_report(stats: dict[str, object]) -> str:
+    by_type = stats["by_type"]  # type: ignore[assignment]
+    by_status = stats["by_status"]  # type: ignore[assignment]
+    rels = stats["relations"]  # type: ignore[assignment]
+    l0 = stats["l0_budget"]  # type: ignore[assignment]
+    sess = stats["sessions_archive"]  # type: ignore[assignment]
+    type_parts = ", ".join(f"{k}={v}" for k, v in by_type.items())
+    status_parts = ", ".join(f"{k}={v}" for k, v in by_status.items())
+    lines = [
+        f"Total entries: {stats['total_entries']} ({status_parts})",
+        f"By type: {type_parts}",
+        f"Anchors & metadata: active_projects={stats['active_projects']}, unfiled={stats['unfiled_active']}, occurred={stats['with_occurred']}, pinned={stats['pinned']}",
+        f"Relations: supersedes={rels['supersedes']}, contradicts={rels['contradicts']}, links={rels['links']}",
+        f"L0 budget: radar={l0['radar_chars']} chars (~{l0['radar_est_tokens']} tok), INDEX={l0['index_chars']} chars (~{l0['index_est_tokens']} tok)",
+        f"Cold archive (sessions/): {sess['files']} file(s), {sess['bytes']} bytes (excluded from L0)",
+    ]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate and validate the long-term memory index")
     mode = parser.add_mutually_exclusive_group()
@@ -1220,7 +1450,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="read-only: list active records that may be stale or due for review",
     )
+    mode.add_argument(
+        "--stats",
+        action="store_true",
+        help="read-only: print repository size, L0 budget, and cold-archive statistics",
+    )
     parser.add_argument("--strict", action="store_true", help="treat missing anchors as errors")
+    parser.add_argument("--json", action="store_true", help="output JSON when used with --stats")
     parser.add_argument("--limit", type=int, default=None, help="limit rows shown with --stale")
     parser.add_argument(
         "--as-of",
@@ -1234,7 +1470,10 @@ def main(argv: list[str] | None = None) -> int:
     if (args.limit is not None or args.as_of is not None) and not args.stale:
         print("error: --limit and --as-of can only be used with --stale", file=sys.stderr)
         return 2
-    if args.strict and (args.stale or args.suggest_links):
+    if args.json and not args.stats:
+        print("error: --json can only be used with --stats", file=sys.stderr)
+        return 2
+    if args.strict and (args.stale or args.suggest_links or args.stats):
         print("error: --strict can only be used with index generation or --check", file=sys.stderr)
         return 2
     if args.limit is not None and args.limit <= 0:
@@ -1265,6 +1504,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {message}", file=sys.stderr)
             return 2
         print(format_stale_report(entries, today=ref_day, limit=args.limit))
+        return 0
+
+    if args.stats:
+        if errors:
+            for message in errors:
+                print(f"error: {message}", file=sys.stderr)
+            return 2
+        stats = collect_stats(entries)
+        if args.json:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+        else:
+            print(format_stats_report(stats))
         return 0
 
     loose = unfiled(entries)
