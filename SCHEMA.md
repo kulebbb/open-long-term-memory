@@ -236,6 +236,7 @@ sh scripts/memory-ctx.sh query <term...> # Mid-chat BM25 lookup (supports --sinc
 sh scripts/memory-ctx.sh stale --limit 5 # Read-only stale memory audit
 sh scripts/memory-ctx.sh stats [--json]  # Read-only repository size, L0 budget, and cold-archive stats
 sh scripts/memory-write.sh upsert ...    # Single-step atomic write/update/supersede + optional piggyback session archive
+sh scripts/memory-write.sh batch ...     # Multi-record atomic JSON batch write + optional session archive in one lock/commit
 ```
 
 Project matching checks `project` records' `repos` field first (exact Git `owner/repo` -> multi-segment path suffix -> bare repo name), then falls back to `<slug>` against the Git root and ancestor directories.

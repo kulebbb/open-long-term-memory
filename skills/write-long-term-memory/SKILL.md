@@ -37,10 +37,68 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
 
 ## Write mode: direct commit vs candidate inbox (multi-agent isolation)
 
-- **Single interactive main session** (user is in the loop and verified the fact): prefer the **single-step atomic CLI `scripts/memory-write.sh`** instead of multi-step manual file edits + `ls`/`rg` + `suggest-links` + `memory-commit`:
+- **Single interactive main session** (user is in the loop and verified the fact): prefer the **single-step atomic CLI `scripts/memory-write.sh`** instead of multi-step manual file edits + `ls`/`rg`/`--help` + `suggest-links` + `memory-commit`:
+
+  ### Quick CLI cheat-sheet (copy-paste, no `--help` needed)
+
+  **1) Batch mode (RECOMMENDED whenever writing 2+ memories or memory + `sessions/` note in one turn):** one stdin JSON call -> single lock, single schema/relation check, single index rebuild, single commit, full rollback on any error.
 
   ```bash
-  # Create or update a memory in one locked call (checks duplicates, validates schema, updates index, commits)
+  sh scripts/memory-write.sh batch --commit -m "memory(session): <summary>" <<'EOF'
+  {
+    "author": "<agent-name>",
+    "date": "YYYY-MM-DD",
+    "writes": [
+      {
+        "op": "upsert",
+        "id": "dec-2026-01-18-example",
+        "type": "decision",
+        "projects": ["example-app"],
+        "people": [],
+        "tags": ["tag1", "tag2"],
+        "occurred": "2026-01-18",
+        "recall_hint": "<natural recall phrase>",
+        "title": "Decision title",
+        "body": "Conclusion: ..."
+      },
+      {
+        "op": "upsert",
+        "id": "profile-existing-id",
+        "type": "profile",
+        "append_update": "Dated update without erasing history"
+      },
+      {
+        "op": "archive",
+        "id": "loop-2026-01-01-old",
+        "note": "Completed"
+      },
+      {
+        "op": "verify",
+        "id": "profile-standing-rule",
+        "review_after": "never"
+      }
+    ],
+    "session": {
+      "slug": "short-topic-slug",
+      "title": "Concise assistant deliverables",
+      "projects": ["example-app"],
+      "tags": ["reference"],
+      "body": "- Concrete URL / comparison / checklist worth recalling later"
+    }
+  }
+  EOF
+  ```
+
+  *(All JSON keys use `snake_case` and unknown keys are rejected. In `writes`, `"op"` defaults to `"upsert"`; optional upsert keys include `supersedes`, `links`, `contradicts`, `repos`, `update: true`, `pin: true|false` [omit on update to preserve]; `"session"` is optional and writes to `sessions/YYYY-MM/` excluded from L0; later items in the same batch can `links`/`supersedes` IDs created earlier in the same batch.)*
+
+  **2) Single-item flags (when writing just 1 record):**
+
+  ```bash
+  # upsert flags: --id --type (profile|person|project|decision|journal|open-loop) --author [--title]
+  #   [--body | --body-file - | --append-update] [--update] [--created --updated --occurred --verified --review-after]
+  #   [--pin | --no-pin] [--projects --people --tags --repos --links --contradicts --supersedes]
+  #   [--source chat|manual|import] [--recall-hint] [--session-note --session-slug --session-date]
+  #   [--no-dup-check] [--no-index] [--commit -m "..." [--all-memory] [--push]] [--json]
   sh scripts/memory-write.sh upsert \
     --id dec-2026-01-18-example-stack --type decision --author <agent-name> \
     --projects <slug> --occurred 2026-01-18 --tags <t1,t2> \
@@ -51,21 +109,13 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
   Conclusion: ...
   EOF
 
-  # Supersede an older fact in one call (automatically marks <old-id> status: superseded)
-  sh scripts/memory-write.sh upsert --id <new-id> --type decision --author <agent-name> \
-    --projects <slug> --supersedes <old-id> --body "..." --commit -m "memory(decision): supersede <old-id>"
-
-  # Append a dated update to an existing profile/project without erasing earlier timeline facts
-  sh scripts/memory-write.sh upsert --id <existing-id> --type profile --author <agent-name> \
-    --append-update "Acquired item B (total now N)" --commit -m "memory(profile): update <existing-id>"
-
-  # Batch multiple writes from one session: pass --no-index on intermediate calls, then --commit --all-memory on the last call.
-  # Close an open-loop or confirm a stale-audit item without touching `updated`:
-  sh scripts/memory-write.sh archive <id> --note "Completed in PR #12" --commit -m "memory(open-loop): archive <id>"
-  sh scripts/memory-write.sh verify <id> --date YYYY-MM-DD --commit -m "memory(verify): confirm <id>"
+  # archive / verify / standalone session:
+  sh scripts/memory-write.sh archive <id> [--note "..."] [--date YYYY-MM-DD] [--commit -m "..."]
+  sh scripts/memory-write.sh verify  <id> [--date YYYY-MM-DD] [--review-after DATE|never|clear] [--commit -m "..."]
+  sh scripts/memory-write.sh session --slug <slug> --author <agent-name> [--date YYYY-MM-DD] [--append] --body "..." [--commit -m "..."]
   ```
 
-- **Optional cold-archive layer for high-value assistant outputs (`sessions/`):** keep the 6 main memory types concise and durable. When a session produces concrete assistant deliverables the user may recall later (recommended URLs, tool comparison tables, troubleshooting checklists, key commands), attach a compact 5–15 line note via `--session-note "..."` (piggybacked in the same `upsert` call with zero extra tool turns) or standalone `sh scripts/memory-write.sh session --slug <slug> --author <agent-name> --body-file - --commit -m "..."`. Notes in `sessions/YYYY-MM/` are excluded from L0 (`INDEX.md` and `moc/radar.md`) and searched on demand via `memory-ctx.sh query --include-sessions`.
+- **Optional cold-archive layer for high-value assistant outputs (`sessions/`):** keep the 6 main memory types concise and durable. When a session produces concrete assistant deliverables the user may recall later (recommended URLs, tool comparison tables, troubleshooting checklists, key commands), attach a compact 5–15 line note via the top-level `"session"` block in `batch`, `--session-note "..."` in `upsert` (zero extra tool turns), or standalone `sh scripts/memory-write.sh session`. Notes in `sessions/YYYY-MM/` are excluded from L0 (`INDEX.md` and `moc/radar.md`) and searched on demand via `memory-ctx.sh query --include-sessions`.
 - **Parallel agents / subagents / worktree workers / unverified mid-task findings**: **never edit `main` directly.** Submit a candidate proposal to `.gitignore`d `inbox/` instead:
 
   ```bash

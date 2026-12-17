@@ -362,6 +362,281 @@ class MemoryWriteTestCase(unittest.TestCase):
         self.assertIn("symbolic link", r_sym.stderr)
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_batch_multi_op_intra_links_supersede_archive_verify_and_session(self) -> None:
+        # 1. Single atomic batch creating a new project, a decision linked to it,
+        #    a profile, an open-loop, and a top-level cold-archive session note.
+        rev_before = _git(self.mem, "rev-list", "--count", "HEAD").stdout.strip()
+        payload1 = {
+            "author": "codex",
+            "date": "2026-03-10",
+            "writes": [
+                {
+                    "id": "project-example-beta",
+                    "type": "project",
+                    "projects": ["example-beta"],
+                    "tags": ["launch"],
+                    "pin": True,
+                    "title": "Example Beta",
+                    "body": "Conclusion: Fictional beta workspace for batch tests.",
+                },
+                {
+                    "op": "upsert",
+                    "id": "dec-2026-03-10-queue",
+                    "type": "decision",
+                    "projects": ["example-beta"],
+                    "links": ["project-example-beta"],
+                    "occurred": "2026-03-09",
+                    "tags": ["queue"],
+                    "title": "Start with SQLite queue",
+                    "body": "Conclusion: Use local SQLite queue during beta.",
+                },
+                {
+                    "op": "upsert",
+                    "id": "profile-sample-pref",
+                    "type": "profile",
+                    "tags": ["tools"],
+                    "title": "Sample tool preferences",
+                    "body": "Conclusion: Prefer zero-dependency scripts.",
+                },
+                {
+                    "op": "upsert",
+                    "id": "loop-2026-03-10-pick-queue",
+                    "type": "open-loop",
+                    "projects": ["example-beta"],
+                    "title": "Finalize queue benchmark",
+                    "body": "Conclusion: Compare throughput before GA.",
+                },
+            ],
+            "session": {
+                "slug": "beta-queue-notes",
+                "title": "Queue Benchmark Links",
+                "projects": ["example-beta"],
+                "tags": ["queue", "bench"],
+                "body": "- Benchmark checklist: https://example.com/queue-bench-42",
+            },
+        }
+        r1 = self.run_write(
+            "batch",
+            "--commit", "-m", "memory(batch): seed beta project and notes",
+            "--json",
+            stdin_text=json.dumps(payload1),
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        data1 = json.loads(r1.stdout)
+        self.assertEqual(data1["count"], 5)
+        self.assertTrue(data1["committed"])
+        self.assertEqual(len(data1["items"]), 4)
+        self.assertEqual(len(data1["sessions"]), 1)
+
+        # Exactly one commit was created for all 5 writes + index.
+        rev_after = _git(self.mem, "rev-list", "--count", "HEAD").stdout.strip()
+        self.assertEqual(int(rev_after), int(rev_before) + 1)
+        self.assertEqual(_git(self.mem, "status", "--porcelain").stdout.strip(), "")
+
+        # Session archive stays out of L0 but is searchable via --include-sessions.
+        self.assertNotIn("queue-bench-42", (self.mem / "INDEX.md").read_text(encoding="utf-8"))
+        self.assertNotIn("queue-bench-42", (self.mem / "moc" / "radar.md").read_text(encoding="utf-8"))
+        q_sess = self.run_ctx("query", "queue-bench-42", "--include-sessions")
+        self.assertEqual(q_sess.returncode, 0, q_sess.stderr)
+        self.assertIn("session-2026-03-10-beta-queue-notes", q_sess.stdout)
+
+        # 2. Second batch: supersede decision, append-update profile, archive loop, verify project.
+        payload2 = {
+            "author": "codex",
+            "date": "2026-03-20",
+            "commit": True,
+            "message": "memory(batch): supersede queue and close loop",
+            "writes": [
+                {
+                    "op": "upsert",
+                    "id": "dec-2026-03-20-queue-v2",
+                    "type": "decision",
+                    "projects": ["example-beta"],
+                    "supersedes": "dec-2026-03-10-queue",
+                    "title": "Switch queue to Postgres SKIP LOCKED",
+                    "body": "Conclusion: Graduate beta queue to Postgres.",
+                },
+                {
+                    "op": "upsert",
+                    "id": "profile-sample-pref",
+                    "type": "profile",
+                    "tags": ["batch"],
+                    "append_update": "Prefer batch writes for multi-fact sessions.",
+                },
+                {
+                    "op": "archive",
+                    "id": "loop-2026-03-10-pick-queue",
+                    "note": "Closed by dec-2026-03-20-queue-v2",
+                },
+                {
+                    "op": "verify",
+                    "id": "project-example-beta",
+                    "review_after": "never",
+                },
+            ],
+        }
+        r2 = self.run_write("batch", stdin_text=json.dumps(payload2))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("BATCH_OK", r2.stdout)
+        self.assertIn("superseded `dec-2026-03-10-queue`", r2.stdout)
+
+        old_dec = (self.mem / "decisions" / "dec-2026-03-10-queue.md").read_text(encoding="utf-8")
+        self.assertIn("status: superseded", old_dec)
+        prof_text = (self.mem / "profile" / "profile-sample-pref.md").read_text(encoding="utf-8")
+        self.assertIn("created: 2026-03-10", prof_text)
+        self.assertIn("updated: 2026-03-20", prof_text)
+        self.assertIn("tags: [tools, batch]", prof_text)
+        self.assertIn("- [2026-03-20] Prefer batch writes for multi-fact sessions.", prof_text)
+        loop_text = (self.mem / "open-loops" / "loop-2026-03-10-pick-queue.md").read_text(encoding="utf-8")
+        self.assertIn("status: archived", loop_text)
+        proj_text = (self.mem / "projects" / "example-beta" / "project-example-beta.md").read_text(encoding="utf-8")
+        self.assertIn("verified: 2026-03-20", proj_text)
+        self.assertIn("updated: 2026-03-10", proj_text)
+        self.assertIn("review_after: never", proj_text)
+
+        chk = subprocess.run(
+            [sys.executable, str(self.mem / "scripts" / "build_memory_index.py"), "--check"],
+            cwd=self.mem,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_batch_atomic_rollback_secret_guard_and_push_preserve(self) -> None:
+        orig_sample = (self.mem / "projects" / "sample-app" / "project-sample-app.md").read_text(encoding="utf-8")
+
+        # 1. Dangling link in 3rd item rolls back earlier new file, new dir, edited file, and session dir.
+        bad_batch = {
+            "author": "codex",
+            "date": "2026-04-01",
+            "writes": [
+                {
+                    "id": "project-rollback-demo",
+                    "type": "project",
+                    "projects": ["rollback-demo"],
+                    "title": "Rollback Demo",
+                    "body": "Conclusion: Should be rolled back.",
+                },
+                {
+                    "id": "project-sample-app",
+                    "type": "project",
+                    "projects": ["sample-app"],
+                    "append_update": "Temporary edit that must roll back.",
+                },
+                {
+                    "id": "journal-2026-04-01-bad-link",
+                    "type": "journal",
+                    "projects": ["rollback-demo"],
+                    "links": ["missing-target-id"],
+                    "body": "Conclusion: Triggers relation validation failure.",
+                },
+            ],
+            "session": {
+                "slug": "rollback-session",
+                "body": "- Temporary session note that must roll back.",
+            },
+        }
+        r_bad = self.run_write(
+            "batch",
+            "--commit", "-m", "memory(batch): should fail",
+            stdin_text=json.dumps(bad_batch),
+        )
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertFalse((self.mem / "projects" / "rollback-demo").exists())
+        self.assertFalse((self.mem / "sessions" / "2026-04").exists())
+        self.assertFalse((self.mem / "sessions").exists())
+        self.assertEqual(
+            (self.mem / "projects" / "sample-app" / "project-sample-app.md").read_text(encoding="utf-8"),
+            orig_sample,
+        )
+        self.assertEqual(_git(self.mem, "status", "--porcelain").stdout.strip(), "")
+
+        # 2. Secret in any item is blocked before touching disk.
+        sec_batch = {
+            "author": "codex",
+            "date": "2026-04-02",
+            "writes": [
+                {
+                    "id": "journal-2026-04-02-ok",
+                    "type": "journal",
+                    "projects": ["sample-app"],
+                    "body": "Conclusion: Clean first item.",
+                },
+                {
+                    "id": "journal-2026-04-02-sec",
+                    "type": "journal",
+                    "projects": ["sample-app"],
+                    "body": "Conclusion: Token sk-1234567890abcdefghijklmnop leaked.",
+                },
+            ],
+        }
+        r_sec = self.run_write("batch", stdin_text=json.dumps(sec_batch))
+        self.assertEqual(r_sec.returncode, 2)
+        self.assertFalse((self.mem / "journal" / "journal-2026-04-02-ok.md").exists())
+
+        # 2b. Unknown / kebab-case JSON keys are rejected instead of silently dropped.
+        typo_batch = {
+            "author": "codex",
+            "date": "2026-04-02",
+            "writes": [
+                {
+                    "id": "journal-2026-04-02-typo",
+                    "type": "journal",
+                    "projects": ["sample-app"],
+                    "recall-hint": "wrong kebab case key",
+                    "body": "Conclusion: Should fail fast on unknown key.",
+                }
+            ],
+        }
+        r_typo = self.run_write("batch", stdin_text=json.dumps(typo_batch))
+        self.assertEqual(r_typo.returncode, 2)
+        self.assertIn("unknown key", r_typo.stderr)
+        self.assertFalse((self.mem / "journal" / "journal-2026-04-02-typo.md").exists())
+
+        # 2c. Empty-string optional date placeholder falls back cleanly to default date.
+        empty_date_batch = {
+            "author": "codex",
+            "date": "",
+            "writes": [
+                {
+                    "id": "journal-2026-04-02-default-date",
+                    "type": "journal",
+                    "projects": ["sample-app"],
+                    "body": "Conclusion: Empty date falls back to today.",
+                }
+            ],
+        }
+        r_ed = self.run_write(
+            "batch",
+            "--commit", "-m", "memory(batch): verify default date fallback",
+            stdin_text=json.dumps(empty_date_batch),
+        )
+        self.assertEqual(r_ed.returncode, 0, r_ed.stderr)
+
+        # 3. Local commit succeeds, --push fails (no origin): worktree preserved cleanly.
+        push_batch = {
+            "author": "codex",
+            "date": "2026-04-03",
+            "writes": [
+                {
+                    "id": "journal-2026-04-03-local-ok",
+                    "type": "journal",
+                    "projects": ["sample-app"],
+                    "body": "Conclusion: Local batch commit survives push error.",
+                }
+            ],
+        }
+        r_push = self.run_write(
+            "batch",
+            "--commit", "--push", "-m", "memory(batch): local commit before push",
+            stdin_text=json.dumps(push_batch),
+        )
+        self.assertEqual(r_push.returncode, 5)
+        self.assertIn("worktree preserved", r_push.stderr)
+        self.assertTrue((self.mem / "journal" / "journal-2026-04-03-local-ok.md").exists())
+        self.assertEqual(_git(self.mem, "status", "--porcelain").stdout.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

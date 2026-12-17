@@ -183,8 +183,9 @@ sh scripts/memory-ctx.sh query <关键词...>
 sh scripts/memory-ctx.sh stale --limit 5
 sh scripts/memory-ctx.sh stats [--json]
 
-# 单步原子写入 / 替代 / 归档 / 复核 / 可选 sessions/ 冷归档
+# 单步或整批原子写入 / 替代 / 归档 / 复核 / 可选 sessions/ 冷归档
 sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
+sh scripts/memory-write.sh batch --commit -m "memory(session): ..." < payload.json
 sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
 
 # 内核锁原子提交（自动重建索引并自愈派生索引 rebase 冲突）

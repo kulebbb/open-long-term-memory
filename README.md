@@ -183,8 +183,9 @@ sh scripts/memory-ctx.sh query <term...>
 sh scripts/memory-ctx.sh stale --limit 5
 sh scripts/memory-ctx.sh stats [--json]
 
-# Single-step atomic write / supersede / archive / verify / optional sessions/ cold archive
+# Single-step or batch atomic write / supersede / archive / verify / optional sessions/ cold archive
 sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
+sh scripts/memory-write.sh batch --commit -m "memory(session): ..." < payload.json
 sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
 
 # Locked atomic commit (rebuilds index & self-heals generated-index rebase conflicts)
