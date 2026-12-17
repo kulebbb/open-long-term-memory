@@ -19,6 +19,7 @@ check:
 	sh -n scripts/memory-ctx.sh
 	sh -n scripts/memory-commit.sh
 	sh -n scripts/memory-inbox.sh
+	sh -n scripts/memory-write.sh
 
 install-skills:
 	sh scripts/install-agent-skills.sh --agent "$(AGENT)"

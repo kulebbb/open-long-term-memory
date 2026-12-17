@@ -33,8 +33,10 @@ type: decision
 status: active
 created: 2026-01-15
 updated: 2026-01-15
+occurred: 2026-01-14            # optional: actual event date (YYYY-MM-DD or YYYY-MM) when different from created
 verified: 2026-02-01            # optional: last human review confirming still valid (do not bump updated)
 review_after: 2026-04-01        # optional: scheduled review date (YYYY-MM-DD) or `never`
+pin: true                       # optional: prioritize in bounded L0 moc/radar.md
 author: user
 tags: [example, architecture]
 projects: [sample-app]
@@ -79,8 +81,10 @@ Recommended fields:
 | `status` | `active`, `superseded`, or `archived` |
 | `created` | Creation date in `YYYY-MM-DD` format |
 | `updated` | Last meaningful update date in `YYYY-MM-DD` format |
+| `occurred` | Optional actual event date (`YYYY-MM-DD` or `YYYY-MM`) when different from `created` |
 | `verified` | Optional date (`YYYY-MM-DD`) when a human last confirmed the entry is still valid (does not overwrite business `updated`) |
 | `review_after` | Optional review date (`YYYY-MM-DD`) for `--stale`, or `never` for permanent exemption |
+| `pin` | Optional boolean (`true` / `false`) to keep high-frequency records pinned in bounded L0 `moc/radar.md` |
 | `author` | `user`, or the short name of the agent that recorded the fact |
 | `tags` | Free-form retrieval tags |
 | `projects` | Project directory slugs under `projects/` |
@@ -187,15 +191,16 @@ python3 scripts/build_memory_index.py --check
 
 Generated outputs:
 
-- `INDEX.md`: L0 entry point with recent decisions and counts
+- `INDEX.md`: L0 entry point with counts, recent decisions, and top active projects (<= 20, `pin: true` prioritized)
 - `moc/standing-rules.md`: active profiles
 - `moc/people.md`: active people, including related projects
 - `moc/decisions.md`: active and superseded decisions
 - `moc/open-loops.md`: active open loops
 - `moc/journal.md`: active and superseded journal records
 - `moc/unfiled.md`: active decisions/open loops with no anchors
-- `moc/radar.md`: 3-line L0 trigger list (active people, active projects, and cross-project/unanchored profile topics; no body text)
+- `moc/radar.md`: bounded 3-line L0 trigger list (top active people <= 15, projects <= 20, global profile topics <= 15; `pin: true` sorted first, overflow collapsed with `(+N more)`)
 - `moc/project-<slug>.md`: one aggregation page per project
+- `sessions/YYYY-MM/` (optional cold archive): concise assistant-output notes written via `scripts/memory-write.sh` (`--session-note` or `session`). Excluded from `INDEX.md` and `moc/radar.md`; searched on demand with `memory-ctx.sh query --include-sessions`.
 
 Project aggregation pages collect the project file, decisions, open loops, journal notes, and related people. A page is generated when a project has at least one active fact.
 
@@ -225,10 +230,12 @@ Relations are not added automatically. Show candidates to the user and add only 
 For routine sessions, use the unified read-only CLI instead of loading Skills or full MOCs up front:
 
 ```bash
-sh scripts/memory-ctx.sh "$PWD"          # One-step startup: throttled sync + matched project MOC + 3-line radar
+sh scripts/memory-ctx.sh "$PWD"          # One-step startup: throttled sync + matched project MOC + bounded 3-line radar
 sh scripts/memory-ctx.sh --hook          # SessionStart Hook adapter (auto-detects Antigravity / Claude Code JSON)
-sh scripts/memory-ctx.sh query <term...> # Mid-chat lookup: L2 expansion for 1-3 hits with relations, L1 list otherwise
+sh scripts/memory-ctx.sh query <term...> # Mid-chat BM25 lookup (supports --since/--until, --type, --snippets, --timeline, --include-sessions)
 sh scripts/memory-ctx.sh stale --limit 5 # Read-only stale memory audit
+sh scripts/memory-ctx.sh stats [--json]  # Read-only repository size, L0 budget, and cold-archive stats
+sh scripts/memory-write.sh upsert ...    # Single-step atomic write/update/supersede + optional piggyback session archive
 ```
 
 Project matching checks `project` records' `repos` field first (exact Git `owner/repo` -> multi-segment path suffix -> bare repo name), then falls back to `<slug>` against the Git root and ancestor directories.
@@ -296,7 +303,8 @@ Hard errors:
 - Invalid or duplicate ID
 - Filename not equal to ID
 - Directory/type mismatch
-- Invalid type, status, or date (including `verified`)
+- Invalid type, status, or date (including `verified` and `occurred`)
+- `pin` is not `true` or `false`
 - `review_after` is neither a valid `YYYY-MM-DD` date nor `never`
 - Dangling `links`, `contradicts`, or `supersedes` target
 - Unknown project slug

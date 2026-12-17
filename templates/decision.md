@@ -4,6 +4,7 @@ type: decision
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# occurred: YYYY-MM-DD        # optional: actual decision/event date if different from created
 # verified: YYYY-MM-DD        # optional: last human review confirming still valid (do not bump updated)
 # review_after: YYYY-MM-DD    # optional: scheduled review date or `never`
 author: user

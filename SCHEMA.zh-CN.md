@@ -33,8 +33,10 @@ type: decision
 status: active
 created: 2026-01-15
 updated: 2026-01-15
+occurred: 2026-01-14            # 可选：事件实际发生日期（YYYY-MM-DD 或 YYYY-MM），与建档日不同时填写
 verified: 2026-02-01            # 可选：最后人工复核确认仍有效的日期（不冲掉业务 updated）
 review_after: 2026-04-01        # 可选：约定到期复核日（YYYY-MM-DD），或填 never 表示永久免检
+pin: true                       # 可选：置顶保留在有界 L0 记忆雷达中
 author: user
 tags: [example, architecture]
 projects: [sample-app]
@@ -79,8 +81,10 @@ confirm_required: true
 | `status` | `active`、`superseded` 或 `archived` |
 | `created` | 创建日期，格式 `YYYY-MM-DD` |
 | `updated` | 最后一次有意义更新的日期 |
+| `occurred` | 可选：事件实际发生日期（`YYYY-MM-DD` 或 `YYYY-MM`），用于时间线与时间窗检索 |
 | `verified` | 可选：最后一次人工复核确认仍有效的日期（`YYYY-MM-DD`，不覆盖业务 `updated`） |
 | `review_after` | 可选：约定复核日期（`YYYY-MM-DD`），或 `never` 表示永久免检 |
+| `pin` | 可选布尔值（`true` / `false`），置顶高频条目使其优先保留在有界 L0 雷达中 |
 | `author` | 用户记录写 `user`；Agent 记录写自己的稳定短名 |
 | `tags` | 用于检索的自由标签 |
 | `projects` | `projects/` 下的项目目录名 |
@@ -187,15 +191,16 @@ python3 scripts/build_memory_index.py --check
 
 生成内容：
 
-- `INDEX.md`：L0 入口，包含最近决定与各分类计数
+- `INDEX.md`：L0 入口，包含分类计数、最近决定与前 20 个活跃项目（`pin: true` 优先）
 - `moc/standing-rules.md`：active profile
 - `moc/people.md`：active person，并反查相关项目
 - `moc/decisions.md`：active 与 superseded decision
 - `moc/open-loops.md`：active open-loop
 - `moc/journal.md`：active 与 superseded journal
 - `moc/unfiled.md`：缺 project/person 锚的 active decision/open-loop
-- `moc/radar.md`：三行 L0 记忆雷达（活跃人物、活跃项目与未挂单项目锚点的全局专题 profile，仅触发词不含正文）
+- `moc/radar.md`：有界三行 L0 记忆雷达（活跃人物 ≤ 15、活跃项目 ≤ 20、全局专题 ≤ 15；`pin: true` 优先，超出折叠为 `(+N more)`，防止大仓库撑爆启动上下文）
 - `moc/project-<slug>.md`：每个项目的聚合页
+- `sessions/YYYY-MM/`（可选冷归档层）：通过 `scripts/memory-write.sh`（`--session-note` 或 `session`）记录高价值助手产物摘要（如链接、对比表、清单），不进入 `INDEX.md` 和 `moc/radar.md`，仅在 `memory-ctx.sh query --include-sessions` 时按需检索。
 
 项目聚合页包含项目文件、决定、未结、时间笔记和相关人物。项目至少有一条 active 事实时才会生成。
 
@@ -225,10 +230,12 @@ python3 scripts/build_memory_index.py --suggest-links <id>
 日常会话无需预读完整 Skill 或全库索引，统一通过轻量只读入口操作：
 
 ```bash
-sh scripts/memory-ctx.sh "$PWD"          # 开工定位：节流同步 + 匹配项目聚合页 + 三行记忆雷达
+sh scripts/memory-ctx.sh "$PWD"          # 开工定位：节流同步 + 匹配项目聚合页 + 有界三行记忆雷达
 sh scripts/memory-ctx.sh --hook          # SessionStart Hook 适配器（自动识别 Antigravity / Claude Code）
-sh scripts/memory-ctx.sh query <关键词>  # 盘中检索：1–3 条自动展开全文及关系链，更多则输出 L1 摘要
+sh scripts/memory-ctx.sh query <关键词>  # 盘中 BM25 检索（支持 --since/--until、--type、--snippets、--timeline、--include-sessions）
 sh scripts/memory-ctx.sh stale --limit 5 # 只读尘封体检
+sh scripts/memory-ctx.sh stats [--json]  # 只读仓库规模、L0 预算与冷归档统计
+sh scripts/memory-write.sh upsert ...    # 单步原子写入/更新/替代 + 可选搭便车写 sessions/ 冷归档
 ```
 
 项目匹配优先按 `project` 文件的 `repos` 字段（精确 Git `owner/repo` → 多段本地路径后缀 → 单段仓库名），未命中时兜底按 `<slug>` 匹配 Git 根目录和祖先目录。
@@ -294,7 +301,8 @@ sh scripts/memory-sync.sh
 - ID 非法或重复
 - 文件名不等于 ID
 - 目录与 type 不符
-- type、status 或日期非法（含 `verified`）
+- type、status 或日期非法（含 `verified`、`occurred`）
+- `pin` 不是 `true` 或 `false`
 - `review_after` 既不是合法日期也不是 `never`
 - `links`、`contradicts` 或 `supersedes` 指向不存在的 ID
 - 项目 slug 不存在

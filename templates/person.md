@@ -4,6 +4,7 @@ type: person
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# pin: true                   # optional: pin key person in bounded L0 moc/radar.md
 author: user
 tags: [example]
 projects: [sample-app]

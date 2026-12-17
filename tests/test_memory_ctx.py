@@ -288,6 +288,148 @@ class MemoryCtxTestCase(unittest.TestCase):
         self.assertIn("AHEAD main@", ahead_res.stdout)
         self.assertFalse(cache_file.exists())
 
+    def test_bm25_stemming_cjk_snippets_and_date_timeline(self) -> None:
+        (self.mem / "journal" / "journal-2026-02-10-garden.md").write_text(
+            "---\n"
+            "id: journal-2026-02-10-garden\n"
+            "type: journal\n"
+            "status: active\n"
+            "created: 2026-02-10\n"
+            "updated: 2026-02-10\n"
+            "occurred: 2026-02-02\n"
+            "author: test-agent\n"
+            "projects: [sample-app]\n"
+            "tags: [botany]\n"
+            "---\n\n"
+            "# Balcony garden notes\n\n"
+            "Conclusion: Routine balcony setup.\n\n"
+            "Details:\n"
+            "- Bought a new succulent plant and upgraded the watering schedule.\n"
+            "- 发布审批流程也在今天同步记录了，猫也在阳台晒太阳。\n",
+            encoding="utf-8",
+        )
+        (self.mem / "journal" / "journal-2026-02-08-nursery.md").write_text(
+            "---\n"
+            "id: journal-2026-02-08-nursery\n"
+            "type: journal\n"
+            "status: active\n"
+            "created: 2026-02-08\n"
+            "updated: 2026-02-08\n"
+            "occurred: 2026-02-07\n"
+            "author: test-agent\n"
+            "projects: [sample-app]\n"
+            "tags: [botany]\n"
+            "---\n\n"
+            "# Nursery visit\n\n"
+            "Conclusion: Picked up a fern plant at the local nursery.\n",
+            encoding="utf-8",
+        )
+        # Plural query ("plants") must match singular ("plant"), and CJK substring matches.
+        res_stem = self.run_ctx("query", "plants", "upgrading")
+        self.assertEqual(res_stem.returncode, 0, res_stem.stderr)
+        self.assertIn("journal-2026-02-10-garden", res_stem.stdout)
+
+        res_cjk = self.run_ctx("query", "发布审批")
+        self.assertEqual(res_cjk.returncode, 0, res_cjk.stderr)
+        self.assertIn("journal-2026-02-10-garden", res_cjk.stdout)
+
+        # Single-character CJK query still extracts matching snippet.
+        res_cjk_char = self.run_ctx("query", "猫", "--expand", "0", "--snippets")
+        self.assertEqual(res_cjk_char.returncode, 0, res_cjk_char.stderr)
+        self.assertIn("阳台晒太阳", res_cjk_char.stdout)
+
+        # Timeline sorts by `occurred` ascending (02-02 before 02-07), even though `created` was reversed.
+        res_tl = self.run_ctx(
+            "query", "plant", "--type", "journal", "--since", "2026-02-01", "--until", "2026-02-10", "--timeline"
+        )
+        self.assertEqual(res_tl.returncode, 0, res_tl.stderr)
+        self.assertIn("2026-02-02 (recorded:2026-02-10)", res_tl.stdout)
+        self.assertLess(
+            res_tl.stdout.index("journal-2026-02-10-garden"),
+            res_tl.stdout.index("journal-2026-02-08-nursery"),
+        )
+
+        # --expand 0 forces L1 list with snippet extraction for body-only numbers/words.
+        res_snip = self.run_ctx("query", "succulent", "--expand", "0", "--snippets")
+        self.assertEqual(res_snip.returncode, 0, res_snip.stderr)
+        self.assertIn("watering schedule", res_snip.stdout)
+
+    def test_cold_archive_sessions_opt_in_and_stats_cli(self) -> None:
+        sess_dir = self.mem / "sessions" / "2026-02"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (sess_dir / "session-2026-02-14-posture-links.md").write_text(
+            "---\n"
+            "id: session-2026-02-14-posture-links\n"
+            "type: session\n"
+            "date: 2026-02-14\n"
+            "author: test-agent\n"
+            "tags: [ergonomics]\n"
+            "---\n\n"
+            "# Ergonomics video links\n\n"
+            "- Recommended Mayo Clinic posture clip: https://example.com/posture-guide\n",
+            encoding="utf-8",
+        )
+        # Default query ignores cold archive and hints at --include-sessions on zero hits.
+        miss = self.run_ctx("query", "posture-guide")
+        self.assertEqual(miss.returncode, 0, miss.stderr)
+        self.assertIn("No matching durable memory found", miss.stdout)
+        self.assertIn("--include-sessions", miss.stdout)
+
+        # Opt-in query retrieves the cold-archive session note.
+        hit = self.run_ctx("query", "posture-guide", "--include-sessions")
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        self.assertIn("session-2026-02-14-posture-links", hit.stdout)
+        self.assertIn("https://example.com/posture-guide", hit.stdout)
+
+        # Stats subcommand exposes L0 budget, cold-archive count, and scan_ms.
+        st = self.run_ctx("stats", "--json")
+        self.assertEqual(st.returncode, 0, st.stderr)
+        data = json.loads(st.stdout)
+        self.assertEqual(data["sessions_archive"]["files"], 1)
+        self.assertIn("scan_ms", data)
+        self.assertIn("l0_budget", data)
+
+    def test_multi_term_stopword_ranking_and_secret_redaction_across_truncation(self) -> None:
+        # Entry A contains "to" inside "storage", while Entry B actually matches "migrate" + "postgres".
+        (self.mem / "journal" / "journal-2026-02-11-storage.md").write_text(
+            "---\n"
+            "id: journal-2026-02-11-storage\n"
+            "type: journal\n"
+            "status: active\n"
+            "created: 2026-02-11\n"
+            "updated: 2026-02-11\n"
+            "author: test-agent\n"
+            "projects: [sample-app]\n"
+            "---\n\n"
+            "# Local storage notes\n\n"
+            "Conclusion: Checked local disk storage layout.\n",
+            encoding="utf-8",
+        )
+        (self.mem / "decisions" / "dec-2026-02-12-postgres-migration.md").write_text(
+            "---\n"
+            "id: dec-2026-02-12-postgres-migration\n"
+            "type: decision\n"
+            "status: active\n"
+            "created: 2026-02-12\n"
+            "updated: 2026-02-12\n"
+            "author: test-agent\n"
+            "projects: [sample-app]\n"
+            "---\n\n"
+            "# Migrate to Postgres\n\n"
+            "Conclusion: Migrate primary database to Postgres.\n\n"
+            + ("filler-word " * 10)
+            + "postgres token sk-boundarysecret1234567890abcdefg should be redacted before truncation.\n",
+            encoding="utf-8",
+        )
+        res = self.run_ctx("query", "how", "to", "migrate", "postgres", "--expand", "0", "--snippets")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("dec-2026-02-12-postgres-migration", res.stdout)
+        self.assertNotIn("sk-boundarysecret", res.stdout)
+        self.assertIn("[REDACTED_SECRET]", res.stdout)
+        self.assertIn("secret-like string detected", res.stderr)
+        # Entry A ("storage" contains "to") must not even be polluted into results by the stopword "to".
+        self.assertNotIn("journal-2026-02-11-storage", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

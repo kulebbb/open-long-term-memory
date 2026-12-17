@@ -19,17 +19,23 @@ For routine startup and mid-conversation lookups, run the lightweight CLI direct
 # 1. One-step startup context (skip if a SessionStart Hook already injected [MEMORY ... · Hook auto-inject])
 sh "<clone>/scripts/memory-ctx.sh" "$PWD"
 
-# 2. Mid-chat lookup when a radar entity or topic comes up
+# 2. Mid-chat BM25 lookup (supports plurals/stems, CJK bigrams, and context snippets)
 sh "<clone>/scripts/memory-ctx.sh" query <term-or-exact-id...>
 
-# 3. Include superseded / archived history when tracing past decisions
-sh "<clone>/scripts/memory-ctx.sh" query <term...> --all
+# 3. Multi-session aggregation & date-window / chronological timeline queries
+sh "<clone>/scripts/memory-ctx.sh" query <term...> --since YYYY-MM-DD --until YYYY-MM-DD --timeline --limit 20
+sh "<clone>/scripts/memory-ctx.sh" query <term...> --type journal,decision --snippets --limit 20
 
-# 4. Read-only stale memory audit (add --limit 5 for periodic reviews)
+# 4. Include superseded / archived history, or cold-archive past assistant outputs (`sessions/`)
+sh "<clone>/scripts/memory-ctx.sh" query <term...> --all
+sh "<clone>/scripts/memory-ctx.sh" query <term...> --include-sessions
+
+# 5. Read-only stale audit & repository/L0 budget stats
 sh "<clone>/scripts/memory-ctx.sh" stale [--limit 5]
+sh "<clone>/scripts/memory-ctx.sh" stats [--json]
 ```
 
-`memory-ctx.sh` throttles `memory-sync.sh` (15-minute clean cache, 60-second offline cache; Hook mode always syncs fresh; pass `--sync` to force), matches `$PWD` or `git remote` against `project` `repos` / `<slug>`, prints `moc/project-<slug>.md` plus the 3-line `moc/radar.md`, and expands 1–3 `query` hits with their declared relations. Candidate proposals in `inbox/` are intentionally excluded from routine recall until promoted to prevent multi-agent trial-and-error pollution (startup output only shows a 1-line pending count when `inbox/` is non-empty).
+`memory-ctx.sh` throttles `memory-sync.sh` (15-minute clean cache, 60-second offline cache; Hook mode always syncs fresh; pass `--sync` to force), matches `$PWD` or `git remote` against `project` `repos` / `<slug>`, prints `moc/project-<slug>.md` plus the bounded 3-line `moc/radar.md`, and ranks `query` hits with standard-library BM25 + field weights (auto-expanding 1–3 hits with relations, or listing L1 summaries with matching context lines). Candidate proposals in `inbox/` and cold-archive session notes in `sessions/` are excluded from routine startup/L0 recall (pass `--include-sessions` when recalling a past assistant-generated list, link, or comparison).
 
 ## When to run deep manual recall
 
@@ -67,7 +73,10 @@ Never bulk-read a whole content directory.
 - If sync was not clean, include the revision basis (`main@<sha>`) and freshness warning.
 - Mention `author` when source trust matters.
 - Follow declared `supersedes`, `contradicts`, and `links` relations and report the chain.
-- If active records conflict without a declared relation, prefer the newer `updated` or `created` value and disclose the conflict.
+- Distinguish **event date** (`occurred`) from **recorded date** (`created`) when answering temporal ordering or duration questions; use `--timeline` and `--since`/`--until` instead of guessing from `updated`.
+- When facts evolve over time (e.g. a revised figure or an incremental addition/removal), prefer the latest dated record and compute the updated total from dated deltas rather than repeating an older snapshot verbatim.
+- If active records genuinely conflict at the same point in time without a declared relation, prefer the newer `updated` or `created` value and disclose the conflict.
+- When asked about a specific past assistant recommendation, URL, or list that is absent from main memory, retry with `--include-sessions` before concluding nothing was recorded.
 - Never reproduce a secret if one appears. Warn the user and avoid repeating the value.
 - If nothing solid matches, say that no durable memory was found. Do not invent a fact.
 

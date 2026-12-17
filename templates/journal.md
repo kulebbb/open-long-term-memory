@@ -4,6 +4,7 @@ type: journal
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# occurred: YYYY-MM-DD        # optional: actual event date (YYYY-MM-DD or YYYY-MM) if different from created
 author: user
 tags: [example]
 projects: [sample-app]
