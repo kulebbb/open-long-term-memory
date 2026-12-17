@@ -234,9 +234,11 @@ sh scripts/memory-ctx.sh "$PWD"          # 开工定位：节流同步 + 匹配�
 sh scripts/memory-ctx.sh --hook          # SessionStart Hook 适配器（自动识别 Antigravity / Claude Code）
 sh scripts/memory-ctx.sh query <关键词>  # 盘中 BM25 检索（支持 --since/--until、--type、--snippets、--timeline、--include-sessions）
 sh scripts/memory-ctx.sh stale --limit 5 # 只读尘封体检
+sh scripts/memory-ctx.sh health [--json] # PA 记忆园丁统一只读健康探针（尘封/重复/置顶超限/过胖项目/超龄冷归档）
 sh scripts/memory-ctx.sh stats [--json]  # 只读仓库规模、L0 预算与冷归档统计
 sh scripts/memory-write.sh upsert ...    # 单步原子写入/更新/替代 + 可选搭便车写 sessions/ 冷归档
 sh scripts/memory-write.sh batch ...     # 单次 JSON 批量原子写入多条记忆 + 可选 sessions/ 冷归档（一次加锁提交）
+sh scripts/memory-write.sh rename-project <旧> <新> --commit -m "..." # 原子重命名项目 slug 及全库引用
 ```
 
 项目匹配优先按 `project` 文件的 `repos` 字段（精确 Git `owner/repo` → 多段本地路径后缀 → 单段仓库名），未命中时兜底按 `<slug>` 匹配 Git 根目录和祖先目录。

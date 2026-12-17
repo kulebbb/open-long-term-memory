@@ -13,7 +13,10 @@ sh scripts/install-agent-skills.sh --agent codex
 # Claude Code
 sh scripts/install-agent-skills.sh --agent claude
 
-# Other platforms (for example Antigravity, Gemini CLI, or custom agents)
+# Antigravity
+sh scripts/install-agent-skills.sh --agent antigravity
+
+# Other platforms (for example Gemini CLI or custom agents)
 sh scripts/install-agent-skills.sh \
   --agent generic \
   --skills-dir <skills-dir> \
@@ -24,7 +27,7 @@ The installer symlinks both Skill directories (`recall-long-term-memory` and `wr
 
 1. Run `sh "<clone>/scripts/memory-ctx.sh" "$PWD"` at startup if no `[MEMORY ` Hook block was injected.
 2. Run `sh "<clone>/scripts/memory-ctx.sh" query "<term>"` whenever a person, project, or topic from the 3-line radar appears in conversation.
-3. Follow `write-long-term-memory` when locking a decision or wrapping up a task — committing single-session writes with `scripts/memory-commit.sh`, and isolating parallel/unverified agent findings in `inbox/` via `scripts/memory-inbox.sh propose`.
+3. Follow `write-long-term-memory` when locking a decision or wrapping up a task — preferring `scripts/memory-write.sh batch --commit` / `upsert --commit` (or `scripts/memory-commit.sh` for manual edits), and isolating parallel/unverified agent findings in `inbox/` via `scripts/memory-inbox.sh propose`.
 
 Run the installer once per machine and agent platform. Subsequent `git pull` updates reach the symlinked Skills automatically. Restart the agent session after installation.
 
@@ -125,26 +128,28 @@ Configure a recurring job in your personal agent tool (for example, in Grok Bot 
 - **Schedule**: `0 9 1-7 * 1` (or "First Monday of every month at 09:00 local time"; verify whether your scheduler uses AND or OR for day-of-month + day-of-week — if standard cron OR semantics apply, run weekly on Monday `0 9 * * 1` and gate on `day <= 7` in the prompt or wrapper).
 - **Working directory / access**: local clone `<clone>` with Git push access only if you explicitly authorize the bot to push.
 
-### Step B — Copyable routine prompt for your Personal Agent
+### Step B — Copyable Memory Gardener routine prompt for your Personal Agent (Sleep-Time Consolidation)
+
+Use `memory-ctx.sh health` as a single read-only probe so your PA (Grok Bot / OpenClaw / scheduled agent) handles stale items, near-duplicate active records, `pin` overflow, bloated projects (>=40 active facts), pending `inbox/` proposals, and year-old `sessions/` compaction — without adding any external model to the repository:
 
 ```text
-Run my monthly long-term memory stale check in "<clone>":
+Run my periodic long-term memory gardener check in "<clone>":
 
 1. Execute:
-   sh "<clone>/scripts/memory-ctx.sh" stale --limit 5 --sync
-   sh "<clone>/scripts/memory-inbox.sh" list
-2. If stale returns "No stale memories need review" AND inbox has no pending proposals, stop silently and do not message me.
-3. For each stale hit (at most 5), read the file if needed and present one concise message listing:
-   - Number, ID, type, idle days, and 1-sentence summary
-   - One recommended action with a 1-sentence reason:
-     * [Archive] completed or obsolete -> set status: archived
-     * [Keep & Verify] still true -> refresh verified: YYYY-MM-DD (do NOT change updated)
-     * [Exempt / Snooze] set review_after: never or review_after: YYYY-MM-DD
-4. If local inbox/ has pending proposals, add a 1-line summary at the bottom (count + whether any are ready or orphaned).
-5. Ask me to confirm in one reply (e.g. "apply all", or "1 keep, 2 archive, 3 never").
-6. NEVER modify, archive, or commit any memory file until I explicitly confirm.
-7. After I confirm, apply the edits per "<clone>/skills/write-long-term-memory/SKILL.md" and commit with:
-   sh "<clone>/scripts/memory-commit.sh" -m "memory(hygiene): monthly stale review" <changed-files...>
+   sh "<clone>/scripts/memory-ctx.sh" health --limit 5 --sync
+2. If health prints "HEALTHY — 0 action items", stop silently and do not message me.
+3. Otherwise, inspect the flagged records (at most 5 per category) and send ONE concise message grouping actionable proposals:
+   - [Archive] completed open-loops or obsolete decisions -> status: archived
+   - [Keep & Verify] still true -> refresh verified: YYYY-MM-DD (do NOT change updated)
+   - [Consolidate / Dedupe] near-duplicate active pairs or bloated project journals -> distill into 1 clean record and supersede/archive the redundant ones
+   - [Unpin / Compact] fix pinned radar overflow or promote/compact >1-year cold-archive notes
+   - [Inbox] 1-line summary of pending inbox/ proposals (if any)
+4. Ask me to confirm in one reply (e.g. "apply all", or "1 keep, 2 archive, 3 merge").
+5. NEVER modify, archive, or commit any memory file until I explicitly confirm.
+6. After I confirm, apply all approved edits in ONE atomic call:
+   sh "<clone>/scripts/memory-write.sh" batch --commit -m "memory(hygiene): periodic gardener consolidation" <<'EOF'
+   { ... }
+   EOF
 ```
 
 ### Step C — Fallback without a personal agent scheduler (`crontab` / `launchd`)

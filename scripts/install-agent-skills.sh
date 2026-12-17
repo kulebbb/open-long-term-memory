@@ -20,7 +20,7 @@ usage() {
 Usage: sh scripts/install-agent-skills.sh [options]
 
 Options:
-  --agent auto|codex|claude|generic
+  --agent auto|codex|claude|antigravity|generic
                                Agent platform (default: auto)
   --skills-dir DIR             Override the platform Skills directory
   --instructions-file FILE     Override the global instruction file
@@ -29,10 +29,11 @@ Options:
   -h, --help                   Show this help
 
 Defaults:
-  codex    CODEX_HOME/skills and CODEX_HOME/AGENTS.md
-           (CODEX_HOME defaults to ~/.codex)
-  claude   ~/.claude/skills and ~/.claude/CLAUDE.md
-  generic  Requires --skills-dir and --instructions-file
+  codex        CODEX_HOME/skills and CODEX_HOME/AGENTS.md
+               (CODEX_HOME defaults to ~/.codex)
+  claude       ~/.claude/skills and ~/.claude/CLAUDE.md
+  antigravity  ~/.gemini/config/skills and ~/.gemini/GEMINI.md
+  generic      Requires --skills-dir and --instructions-file
 
 The installer only replaces symlinks that point to this repository. It never
 overwrites a regular file or an unrelated directory.
@@ -84,8 +85,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$AGENT" in
-  auto|codex|claude|generic) ;;
-  *) die "--agent must be auto, codex, claude, or generic" ;;
+  auto|codex|claude|antigravity|generic) ;;
+  *) die "--agent must be auto, codex, claude, antigravity, or generic" ;;
 esac
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
@@ -97,20 +98,27 @@ SOURCE_SKILLS="$REPO_ROOT/skills"
 detect_agent() {
   codex_present=0
   claude_present=0
+  agy_present=0
   if [ -n "${CODEX_HOME:-}" ] || [ -d "$HOME/.codex" ]; then
     codex_present=1
   fi
   if [ -d "$HOME/.claude" ]; then
     claude_present=1
   fi
+  if [ -d "$HOME/.gemini/config" ]; then
+    agy_present=1
+  fi
 
-  if [ "$codex_present" -eq 1 ] && [ "$claude_present" -eq 1 ]; then
-    die "both Codex and Claude directories were detected; pass --agent codex or --agent claude"
+  found=$((codex_present + claude_present + agy_present))
+  if [ "$found" -gt 1 ]; then
+    die "multiple agent directories were detected; pass --agent codex, claude, or antigravity"
   fi
   if [ "$codex_present" -eq 1 ]; then
     AGENT="codex"
   elif [ "$claude_present" -eq 1 ]; then
     AGENT="claude"
+  elif [ "$agy_present" -eq 1 ]; then
+    AGENT="antigravity"
   else
     die "no supported agent directory detected; pass --agent or use --agent generic with paths"
   fi
@@ -127,6 +135,10 @@ case "$AGENT" in
   claude)
     SKILLS_DIR="${SKILLS_DIR_OVERRIDE:-$HOME/.claude/skills}"
     INSTRUCTIONS_FILE="${INSTRUCTIONS_FILE_OVERRIDE:-$HOME/.claude/CLAUDE.md}"
+    ;;
+  antigravity)
+    SKILLS_DIR="${SKILLS_DIR_OVERRIDE:-$HOME/.gemini/config/skills}"
+    INSTRUCTIONS_FILE="${INSTRUCTIONS_FILE_OVERRIDE:-$HOME/.gemini/GEMINI.md}"
     ;;
   generic)
     [ -n "$SKILLS_DIR_OVERRIDE" ] || die "--agent generic requires --skills-dir"
@@ -183,9 +195,9 @@ instruction_block() {
   cat <<EOF
 $BEGIN_MARK
 Long-term memory (clone: "$REPO_ROOT"):
-- Startup: if no \`[MEMORY \` Hook block was injected, run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" "\$PWD"\` on your first command to load the active project MOC and 3-line memory radar.
-- Mid-chat lookup: when the conversation mentions a person, project, or topic from the radar, run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" query "<term>"\`. For deep conflict tracing, read "$REPO_ROOT/skills/recall-long-term-memory/SKILL.md".
-- Writing & wrap-up: when locking a decision or wrapping up a task, read "$REPO_ROOT/skills/write-long-term-memory/SKILL.md". Commit single-session writes with \`sh "$REPO_ROOT/scripts/memory-commit.sh"\`; isolate parallel/unverified agent findings in \`inbox/\` via \`sh "$REPO_ROOT/scripts/memory-inbox.sh" propose\`.
+- Startup: if no \`[MEMORY \` Hook block was injected, run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" "\$PWD"\` on your first command to load the bounded active project MOC and 3-line memory radar.
+- Mid-chat lookup: when the conversation mentions a person, project, or topic from the radar (or past context), run \`sh "$REPO_ROOT/scripts/memory-ctx.sh" query <2-4 concise keywords>\` (add \`--include-sessions\` for past assistant deliverables, \`--all\` for superseded/archived history). For deep conflict tracing, read "$REPO_ROOT/skills/recall-long-term-memory/SKILL.md".
+- Writing & wrap-up: when locking a decision or wrapping up a task, follow "$REPO_ROOT/skills/write-long-term-memory/SKILL.md". Prefer \`sh "$REPO_ROOT/scripts/memory-write.sh" batch --commit\` (or \`upsert --commit\`; use \`sh "$REPO_ROOT/scripts/memory-commit.sh"\` for manual file edits); isolate parallel/unverified agent findings in \`inbox/\` via \`sh "$REPO_ROOT/scripts/memory-inbox.sh" propose\`.
 $END_MARK
 EOF
 }

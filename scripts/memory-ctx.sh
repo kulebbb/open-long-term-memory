@@ -10,13 +10,14 @@
 #                                [--snippets] [--timeline] [--include-sessions] [--sync]
 #   sh scripts/memory-ctx.sh stale [--limit N] [--as-of YYYY-MM-DD] [--sync]
 #   sh scripts/memory-ctx.sh stats [--json] [--sync]
+#   sh scripts/memory-ctx.sh health [--limit N] [--as-of YYYY-MM-DD] [--json] [--sync]
 #   sh scripts/memory-ctx.sh --hook [auto|agy|claude]
 set -u
 
 CALLER_PWD="$(pwd)"
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
-if [ "${1:-}" = "query" ] || [ "${1:-}" = "stale" ] || [ "${1:-}" = "stats" ]; then
+if [ "${1:-}" = "query" ] || [ "${1:-}" = "stale" ] || [ "${1:-}" = "stats" ] || [ "${1:-}" = "health" ]; then
   if ! command -v python3 >/dev/null 2>&1; then
     echo "error: python3 is required to run memory_ctx.py" >&2
     exit 1

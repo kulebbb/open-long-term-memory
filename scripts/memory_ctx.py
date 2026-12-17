@@ -8,6 +8,7 @@ Usage:
                                       [--snippets] [--timeline] [--include-sessions] [--sync]
   python3 scripts/memory_ctx.py stale [--limit N] [--as-of YYYY-MM-DD] [--sync]
   python3 scripts/memory_ctx.py stats [--json] [--sync]
+  python3 scripts/memory_ctx.py health [--limit N] [--dup-threshold F] [--as-of YYYY-MM-DD] [--json] [--sync]
   python3 scripts/memory_ctx.py --hook [auto|agy|claude] [--caller-pwd <dir>]
 """
 
@@ -20,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from datetime import date
@@ -37,11 +39,24 @@ TIMELINE_DEFAULT_LIMIT = 20
 MAX_NON_GIT_ANCESTORS = 8
 BM25_K1 = 1.2
 BM25_B = 0.75
+CACHE_SCHEMA_VERSION = 1
+HEALTH_DUP_THRESHOLD = 55.0
+HEALTH_DEFAULT_LIMIT = 5
 
 SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(
+        r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^\s:/@\"'`<>)}\],;]+:[^\s/@\"'`<>)}\],;]+@[^\s\"'`<>)}\],;]+"
+    ),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
+    re.compile(r"\bLTAI[0-9A-Za-z]{16,}\b"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])"),
+    re.compile(
+        r"(?<![A-Za-z0-9_-])Bearer\s+eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"
+    ),
 )
 REL_PARENT_LINK_RE = re.compile(r"\]\(\.\./")
 TOKEN_SPLIT_RE = re.compile(r"[\s()（）/|,，、;；:：]+")
@@ -431,6 +446,14 @@ def build_startup_context(
     out: list[str] = [f"[MEMORY {sync_line}{mode_note}] {match_desc}"]
     if sync_line.startswith("DIVERGED"):
         out.append("WARNING: memory clone diverged from origin/main; confirm with user before overwriting.")
+    elif sync_line.startswith("AHEAD"):
+        out.append("Note: local memory has unpushed commit(s); push origin/main (when authorized) so other hosts stay synced.")
+
+    for ov in bmi.pin_overflow_report(entries, groups):
+        out.append(
+            f"WARNING: pinned `{ov['lane']}` ({ov['pinned_count']}) exceeds L0 cap ({ov['limit']}); "
+            "oldest pinned items are truncated from radar."
+        )
 
     pending_total, pending_ready = pending_inbox_counts()
     if pending_total > 0:
@@ -441,7 +464,9 @@ def build_startup_context(
 
     if slug and slug != "__self__" and slug in groups:
         rel = bmi.PROJECT_PAGE.format(slug=slug)
-        raw_proj = bmi.project_page_block(rel, slug, groups[slug], persons).strip()
+        raw_proj = bmi.project_page_block(
+            rel, slug, groups[slug], persons, startup_compact=True
+        ).strip()
         proj_block = REL_PARENT_LINK_RE.sub("](", raw_proj)
         if proj_block:
             out.append(f"--- Project memory ({slug}) ---")
@@ -553,54 +578,322 @@ def extract_query_tokens(terms: list[str]) -> list[str]:
     return ordered
 
 
-def load_session_entries() -> tuple[list[bmi.Entry], dict[str, tuple[str, str]]]:
-    """Load optional cold-archive session notes under `sessions/` (excluded from L0)."""
-    base = ROOT / bmi.SESSIONS_DIR
-    if not base.is_dir():
-        return [], {}
+def _cache_file_path() -> Path | None:
+    gd = resolve_git_dir(ROOT)
+    if gd is None or not gd.is_dir():
+        return None
+    return gd / "memory-ctx-index.json"
+
+
+def _load_disk_cache() -> dict[str, dict[str, object]]:
+    """Load disposable mtime/size-keyed token+metadata cache from `.git/memory-ctx-index.json`."""
+    cpath = _cache_file_path()
+    if cpath is None or not cpath.is_file():
+        return {}
+    try:
+        raw = json.loads(cpath.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("version") == CACHE_SCHEMA_VERSION:
+            files = raw.get("files")
+            if isinstance(files, dict):
+                return files
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_disk_cache(files_cache: dict[str, dict[str, object]]) -> None:
+    """Persist disposable cache atomically; silently ignore read-only or non-Git failures."""
+    cpath = _cache_file_path()
+    if cpath is None:
+        return
+    tmp = cpath.with_name(f"{cpath.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        payload = {"version": CACHE_SCHEMA_VERSION, "files": files_cache}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cpath)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _entry_to_cache_dict(entry: bmi.Entry) -> dict[str, object]:
+    return {
+        "path": entry.path,
+        "id": entry.id,
+        "type": entry.type,
+        "status": entry.status,
+        "created": entry.created,
+        "updated": entry.updated,
+        "title": entry.title,
+        "summary": entry.summary,
+        "recall_hint": entry.recall_hint,
+        "projects": entry.projects,
+        "people": entry.people,
+        "tags": entry.tags,
+        "links": entry.links,
+        "contradicts": entry.contradicts,
+        "repos": entry.repos,
+        "supersedes": entry.supersedes,
+        "verified": entry.verified,
+        "review_after": entry.review_after,
+        "occurred": entry.occurred,
+        "pin": entry.pin,
+    }
+
+
+def _entry_from_cache_dict(d: dict[str, object]) -> bmi.Entry:
+    return bmi.Entry(
+        path=str(d["path"]),
+        id=str(d["id"]),
+        type=str(d["type"]),
+        status=str(d["status"]),
+        created=str(d["created"]),
+        updated=str(d["updated"]),
+        title=str(d["title"]),
+        summary=str(d["summary"]),
+        recall_hint=str(d["recall_hint"]),
+        projects=list(d.get("projects") or []),  # type: ignore[arg-type]
+        people=list(d.get("people") or []),  # type: ignore[arg-type]
+        tags=list(d.get("tags") or []),  # type: ignore[arg-type]
+        links=list(d.get("links") or []),  # type: ignore[arg-type]
+        contradicts=list(d.get("contradicts") or []),  # type: ignore[arg-type]
+        repos=list(d.get("repos") or []),  # type: ignore[arg-type]
+        supersedes=str(d["supersedes"]) if d.get("supersedes") else None,
+        verified=str(d["verified"]) if d.get("verified") else None,
+        review_after=str(d["review_after"]) if d.get("review_after") else None,
+        occurred=str(d["occurred"]) if d.get("occurred") else None,
+        pin=bool(d.get("pin", False)),
+    )
+
+
+def _meta_blob_for(entry: bmi.Entry) -> str:
+    return " ".join(
+        [
+            entry.id.replace("-", " "),
+            entry.title,
+            entry.recall_hint,
+            entry.summary,
+            " ".join(entry.projects),
+            " ".join(entry.people),
+            " ".join(entry.tags),
+            " ".join(entry.repos),
+        ]
+    )
+
+
+def load_entries_with_cache(
+    *,
+    include_sessions: bool = False,
+    since: str | None = None,
+    until: str | None = None,
+) -> tuple[list[bmi.Entry], dict[str, dict[str, object]], dict[str, tuple[str, str]]]:
+    """Load main entries (and optional pruned `sessions/`) using disposable `.git/` mtime cache.
+
+    Unchanged files are served directly from cache (metadata + token counts) without reading
+    their Markdown bodies from disk. Returns (entries, token_stats_by_id, loaded_details_by_id).
+    """
+    cache = _load_disk_cache()
     visible = bmi.git_visible_files()
     entries: list[bmi.Entry] = []
-    details: dict[str, tuple[str, str]] = {}
+    token_stats: dict[str, dict[str, object]] = {}
+    loaded_details: dict[str, tuple[str, str]] = {}
     seen_ids: set[str] = set()
-    for path in sorted(base.rglob("*.md")):
-        if path.is_symlink() or path.name.startswith((".", "_")):
-            continue
+    dirty = False
+    live_paths: set[str] = set()
+
+    def _process_file(path: Path, is_session: bool) -> None:
+        nonlocal dirty
         rel = path.relative_to(ROOT).as_posix()
+        if path.is_symlink() or path.name.startswith((".", "_")):
+            return
         if visible is not None and rel not in visible:
-            continue
+            return
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        live_paths.add(rel)
+        cached = cache.get(rel)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+            and isinstance(cached.get("entry"), dict)
+            and isinstance(cached.get("mc"), dict)
+            and isinstance(cached.get("bc"), dict)
+        ):
+            try:
+                entry = _entry_from_cache_dict(cached["entry"])  # type: ignore[arg-type]
+                blen_val = int(cached.get("blen", 1))
+                author_val = str(cached.get("author") or "unknown")
+                if entry.id and entry.id not in seen_ids:
+                    seen_ids.add(entry.id)
+                    entries.append(entry)
+                    token_stats[entry.id] = {
+                        "mc": cached["mc"],
+                        "bc": cached["bc"],
+                        "blen": blen_val,
+                        "author": author_val,
+                    }
+                return
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        # Cache miss: parse Markdown file from disk and refresh cache entry.
         try:
             raw = path.read_text(encoding="utf-8")
             fields, body = bmi.parse_frontmatter(raw)
         except (OSError, UnicodeDecodeError, ValueError):
+            return
+
+        body_stripped = body.strip()
+        if is_session:
+            sid = str(fields.get("id") or path.stem).strip()
+            if not sid:
+                return
+            sdate = str(fields.get("date") or fields.get("created") or "").strip()
+            author = str(fields.get("author") or "unknown").strip()
+            entry = bmi.Entry(
+                path=rel,
+                id=sid,
+                type="session",
+                status="active",
+                created=sdate,
+                updated=str(fields.get("updated") or sdate).strip(),
+                title=bmi.title_of(body, sid),
+                summary=bmi.summary_of(body),
+                recall_hint=str(fields.get("recall_hint") or "").strip(),
+                projects=bmi.as_list(fields.get("projects")),
+                people=bmi.as_list(fields.get("people")),
+                tags=bmi.as_list(fields.get("tags")),
+                links=bmi.as_list(fields.get("links")),
+                contradicts=[],
+                repos=[],
+                supersedes=None,
+                occurred=sdate or None,
+            )
+        else:
+            entry_id = str(fields.get("id") or "").strip()
+            if not entry_id:
+                return
+            entry_type = str(fields.get("type") or "").strip()
+            status = str(fields.get("status") or "").strip()
+            created = str(fields.get("created") or "").strip()
+            updated = str(fields.get("updated") or created).strip()
+            author = str(fields.get("author") or "unknown").strip()
+            raw_ver = fields.get("verified")
+            verified = str(raw_ver).strip() if raw_ver else None
+            raw_rev = fields.get("review_after")
+            review_after = str(raw_rev).strip() if raw_rev else None
+            raw_occ = fields.get("occurred")
+            occurred = str(raw_occ).strip() if raw_occ else None
+            pin = str(fields.get("pin") or "").strip().lower() == "true"
+            sup = fields.get("supersedes")
+            entry = bmi.Entry(
+                path=rel,
+                id=entry_id,
+                type=entry_type,
+                status=status,
+                created=created,
+                updated=updated,
+                title=bmi.title_of(body, entry_id),
+                summary=bmi.summary_of(body),
+                recall_hint=str(fields.get("recall_hint") or "").strip(),
+                projects=bmi.as_list(fields.get("projects")),
+                people=bmi.as_list(fields.get("people")),
+                tags=bmi.as_list(fields.get("tags")),
+                links=bmi.as_list(fields.get("links")),
+                contradicts=bmi.as_list(fields.get("contradicts")),
+                repos=bmi.as_list(fields.get("repos")),
+                supersedes=str(sup) if sup else None,
+                verified=verified if verified and bmi.valid_date(verified) else None,
+                review_after=(
+                    review_after
+                    if review_after and (review_after == "never" or bmi.valid_date(review_after))
+                    else None
+                ),
+                occurred=occurred if occurred and bmi.valid_occurred(occurred) else None,
+                pin=pin,
+            )
+
+        mc = dict(Counter(tokenize_text(_meta_blob_for(entry))))
+        b_toks = tokenize_text(body_stripped)
+        bc = dict(Counter(b_toks))
+        blen = max(1, len(b_toks))
+
+        cache[rel] = {
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "author": author,
+            "entry": _entry_to_cache_dict(entry),
+            "mc": mc,
+            "bc": bc,
+            "blen": blen,
+        }
+        dirty = True
+        if entry.id not in seen_ids:
+            seen_ids.add(entry.id)
+            entries.append(entry)
+            token_stats[entry.id] = {"mc": mc, "bc": bc, "blen": blen, "author": author}
+            loaded_details[entry.id] = (author, body_stripped)
+
+    for dirname in bmi.CONTENT_DIRS:
+        base = ROOT / dirname
+        if not base.is_dir():
             continue
-        sid = str(fields.get("id") or path.stem).strip()
-        if not sid or sid in seen_ids:
-            continue
-        seen_ids.add(sid)
-        sdate = str(fields.get("date") or fields.get("created") or "").strip()
-        author = str(fields.get("author") or "unknown").strip()
-        entry = bmi.Entry(
-            path=rel,
-            id=sid,
-            type="session",
-            status="active",
-            created=sdate,
-            updated=str(fields.get("updated") or sdate).strip(),
-            title=bmi.title_of(body, sid),
-            summary=bmi.summary_of(body),
-            recall_hint=str(fields.get("recall_hint") or "").strip(),
-            projects=bmi.as_list(fields.get("projects")),
-            people=bmi.as_list(fields.get("people")),
-            tags=bmi.as_list(fields.get("tags")),
-            links=bmi.as_list(fields.get("links")),
-            contradicts=[],
-            repos=[],
-            supersedes=None,
-            occurred=sdate or None,
-        )
-        entries.append(entry)
-        details[sid] = (author, body.strip())
-    return entries, details
+        for path in sorted(base.rglob("*.md")):
+            _process_file(path, is_session=False)
+
+    if include_sessions:
+        sess_base = ROOT / bmi.SESSIONS_DIR
+        if sess_base.is_dir():
+            since_ym = since[:7] if since and len(since) >= 7 else None
+            until_ym = until[:7] if until and len(until) >= 7 else None
+            for child in sorted(sess_base.iterdir()):
+                if child.is_symlink() or child.name.startswith((".", "_")):
+                    continue
+                if child.is_dir():
+                    # Prune out-of-window YYYY-MM session buckets before scanning files inside.
+                    if bmi.YEAR_MONTH_RE.match(child.name):
+                        if since_ym and child.name < since_ym:
+                            continue
+                        if until_ym and child.name > until_ym:
+                            continue
+                    for path in sorted(child.rglob("*.md")):
+                        _process_file(path, is_session=True)
+                elif child.is_file() and child.suffix == ".md":
+                    _process_file(child, is_session=True)
+
+    # Evict deleted main-memory paths from cache when doing a full main scan.
+    if not (since or until):
+        for stale_rel in list(cache.keys()):
+            if stale_rel not in live_paths:
+                if not include_sessions and stale_rel.startswith(f"{bmi.SESSIONS_DIR}/"):
+                    continue
+                del cache[stale_rel]
+                dirty = True
+
+    if dirty:
+        _save_disk_cache(cache)
+
+    return entries, token_stats, loaded_details
+
+
+def load_session_entries(
+    *, since: str | None = None, until: str | None = None
+) -> tuple[list[bmi.Entry], dict[str, tuple[str, str]]]:
+    """Load optional cold-archive session notes under `sessions/` (pruning out-of-window YYYY-MM dirs)."""
+    all_entries, _, loaded_details = load_entries_with_cache(
+        include_sessions=True, since=since, until=until
+    )
+    sessions = [e for e in all_entries if e.type == "session"]
+    details = {
+        e.id: loaded_details[e.id] if e.id in loaded_details else read_entry_detail(e)
+        for e in sessions
+    }
+    return sessions, details
 
 
 def _date_bounds(value: str) -> tuple[str, str]:
@@ -716,45 +1009,70 @@ def score_entry_for_term(entry: bmi.Entry, body_lower: str, term_lower: str) -> 
     return score
 
 
+def _term_needs_raw_body_scan(term_lower: str) -> bool:
+    """Return True when a query term cannot be verified solely from cached BM25 tokens."""
+    if not term_lower:
+        return False
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in term_lower)
+    if has_cjk:
+        # Pure 2-char CJK bigrams are directly in token cache; 1-char, 3+ char, or mixed CJK+ASCII terms scan raw body.
+        return not (len(term_lower) == 2 and all("\u4e00" <= ch <= "\u9fff" for ch in term_lower))
+    # Pure ASCII word/hyphen terms can be substring-matched against cached tokens; anything else scans raw body.
+    return not bool(re.fullmatch(r"[a-z0-9-]+", term_lower))
+
+
 def _compute_bm25_scores(
     pool: list[bmi.Entry],
     details: dict[str, tuple[str, str]],
     clean_terms: list[str],
     query_tokens: list[str],
+    *,
+    token_stats: dict[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, float], list[str]]:
     """Score candidate entries via BM25 + field weighting + exact-phrase bonuses."""
     if not pool:
         return {}, []
 
-    meta_counts: dict[str, Counter[str]] = {}
-    body_counts: dict[str, Counter[str]] = {}
+    meta_counts: dict[str, dict[str, int]] = {}
+    body_counts: dict[str, dict[str, int]] = {}
     body_lens: dict[str, int] = {}
     body_lowers: dict[str, str] = {}
     df: Counter[str] = Counter()
 
+    has_non_stop = any(t.lower() not in EN_STOPWORDS for t in clean_terms)
+    active_raw_terms = [
+        t.lower() for t in clean_terms if not (has_non_stop and t.lower() in EN_STOPWORDS)
+    ]
+    need_body_scan = any(_term_needs_raw_body_scan(t) for t in active_raw_terms)
+
     for entry in pool:
-        _, body = details[entry.id]
-        body_lowers[entry.id] = body.lower()
-        meta_blob = " ".join(
-            [
-                entry.id.replace("-", " "),
-                entry.title,
-                entry.recall_hint,
-                entry.summary,
-                " ".join(entry.projects),
-                " ".join(entry.people),
-                " ".join(entry.tags),
-                " ".join(entry.repos),
-            ]
-        )
-        m_toks = tokenize_text(meta_blob)
-        b_toks = tokenize_text(body)
-        mc = Counter(m_toks)
-        bc = Counter(b_toks)
-        meta_counts[entry.id] = mc
-        body_counts[entry.id] = bc
-        body_lens[entry.id] = max(1, len(b_toks))
-        for tok in set(mc.keys()) | set(bc.keys()):
+        eid = entry.id
+        if token_stats is not None and eid in token_stats:
+            ts = token_stats[eid]
+            mc = ts["mc"]  # type: ignore[assignment]
+            bc = ts["bc"]  # type: ignore[assignment]
+            blen = int(ts["blen"])
+            if need_body_scan:
+                if eid not in details:
+                    details[eid] = read_entry_detail(entry)
+                body_lowers[eid] = details[eid][1].lower()
+            else:
+                body_lowers[eid] = ""
+        else:
+            if eid not in details:
+                details[eid] = read_entry_detail(entry)
+            _, body = details[eid]
+            body_lowers[eid] = body.lower()
+            m_toks = tokenize_text(_meta_blob_for(entry))
+            b_toks = tokenize_text(body)
+            mc = dict(Counter(m_toks))
+            bc = dict(Counter(b_toks))
+            blen = max(1, len(b_toks))
+
+        meta_counts[eid] = mc  # type: ignore[assignment]
+        body_counts[eid] = bc  # type: ignore[assignment]
+        body_lens[eid] = blen
+        for tok in set(mc.keys()) | set(bc.keys()):  # type: ignore[union-attr]
             df[tok] += 1
 
     n_docs = len(pool)
@@ -766,20 +1084,22 @@ def _compute_bm25_scores(
 
     # Exact ID matches always pin first; multi-term queries rank by combined BM25 + phrase score
     # while skipping English stopwords whenever content terms exist.
-    has_non_stop = any(t.lower() not in EN_STOPWORDS for t in clean_terms)
     single_term_query = len(clean_terms) == 1
-    for raw_term in clean_terms:
-        tl = raw_term.lower()
-        if has_non_stop and tl in EN_STOPWORDS:
-            continue
+    for tl in active_raw_terms:
         phrase_hits: dict[str, int] = {}
+        term_norm = stem_en(tl) if tl.isascii() and tl.isalpha() else tl
         for entry in pool:
-            s = score_entry_for_term(entry, body_lowers[entry.id], tl)
+            eid = entry.id
+            s = score_entry_for_term(entry, body_lowers[eid], tl)
+            if not s and not need_body_scan:
+                bc = body_counts[eid]
+                if tl in bc or term_norm in bc or any(tl in k or term_norm in k for k in bc):
+                    s = 10
             if s > 0:
-                phrase_hits[entry.id] = s
-                scores[entry.id] = scores.get(entry.id, 0.0) + float(s) * 0.6
-                if entry.id.lower() == tl and entry.id not in pinned:
-                    pinned.append(entry.id)
+                phrase_hits[eid] = s
+                scores[eid] = scores.get(eid, 0.0) + float(s) * 0.6
+                if entry.id.lower() == tl and eid not in pinned:
+                    pinned.append(eid)
         if single_term_query and phrase_hits:
             best_id = max(
                 phrase_hits,
@@ -916,28 +1236,17 @@ def run_query(
         return 2
 
     sync_line = sync_status(force=force_sync)
-    errors: list[str] = []
-    warnings: list[str] = []
-    entries = bmi.load_entries(errors, warnings)
+    entries, token_stats, details = load_entries_with_cache(
+        include_sessions=include_sessions,
+        since=since,
+        until=until,
+    )
     by_id = {e.id: e for e in entries if e.id}
     by_id_lower = {e.id.lower(): e for e in entries if e.id}
 
     pool = [e for e in entries if e.id and (include_all or e.status == "active")]
-    details: dict[str, tuple[str, str]] = {}
-    for entry in pool:
-        details[entry.id] = read_entry_detail(entry)
 
-    session_entries: list[bmi.Entry] = []
-    if include_sessions:
-        session_entries, session_details = load_session_entries()
-        for se in session_entries:
-            if se.id not in by_id:
-                by_id[se.id] = se
-                by_id_lower[se.id.lower()] = se
-                pool.append(se)
-                details[se.id] = session_details[se.id]
-
-    # Apply structural & date-window filters before scoring.
+    # Apply structural & date-window filters BEFORE reading any raw bodies from disk.
     proj_lower = project_filter.strip().lower() if project_filter else ""
     person_lower = person_filter.strip().lower() if person_filter else ""
     filtered_pool: list[bmi.Entry] = []
@@ -979,7 +1288,13 @@ def run_query(
 
     entry_map = {e.id: e for e in filtered_pool}
     if clean_terms:
-        total_scores, pinned = _compute_bm25_scores(filtered_pool, details, clean_terms, query_tokens)
+        total_scores, pinned = _compute_bm25_scores(
+            filtered_pool,
+            details,
+            clean_terms,
+            query_tokens,
+            token_stats=token_stats,
+        )
         ranked_ids = sorted(
             total_scores,
             key=lambda eid: (
@@ -1045,6 +1360,8 @@ def run_query(
             secret_warned = secret_warned or had_s
             print(f"- [{date_note}] {entry.id} ({badge}) `{entry.path}` — {safe_sum}")
             if clean_terms:
+                if eid not in details:
+                    details[eid] = read_entry_detail(entry)
                 _, body = details[eid]
                 snips, had_sn = extract_snippets(body, query_tokens, clean_terms, max_snippets=2)
                 secret_warned = secret_warned or had_sn
@@ -1065,10 +1382,15 @@ def run_query(
         expand_ids = ordered_ids
     else:
         expand_ids = [eid for eid in ordered_ids if eid.lower() in exact_ids][:expand_limit]
+        # When a keyword search has >expand_limit hits, still expand Top-1 to avoid an extra round-trip.
+        if not expand_ids and expand_limit > 0 and clean_terms and ordered_ids:
+            expand_ids = [ordered_ids[0]]
 
     if expand_ids:
         for idx, eid in enumerate(expand_ids):
             entry = entry_map[eid]
+            if eid not in details:
+                details[eid] = read_entry_detail(entry)
             author, body = details[eid]
             safe_body, had_secret = redact_secrets(body)
             secret_warned = secret_warned or had_secret
@@ -1107,6 +1429,8 @@ def run_query(
                 f"- {entry.id} [{badge}{occ_str}, updated:{entry.updated}] `{entry.path}`{conflict_flag} — {safe_sum}"
             )
             if clean_terms:
+                if eid not in details:
+                    details[eid] = read_entry_detail(entry)
                 _, body = details[eid]
                 max_sn = 2 if show_snippets else 1
                 snips, had_sn = extract_snippets(body, query_tokens, clean_terms, max_snippets=max_sn)
@@ -1182,6 +1506,269 @@ def run_stale(limit: int | None = None, as_of: str | None = None, force_sync: bo
     print(safe_report)
     if had_secret:
         print("warning: secret-like string detected and redacted; inspect and clean the source file.", file=sys.stderr)
+    return 0
+
+
+def _redact_json_values(obj: object) -> tuple[object, bool]:
+    """Recursively redact secrets inside string values before JSON serialization."""
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        out_list: list[object] = []
+        any_sec = False
+        for item in obj:
+            red, had = _redact_json_values(item)
+            out_list.append(red)
+            any_sec = any_sec or had
+        return out_list, any_sec
+    if isinstance(obj, dict):
+        out_dict: dict[object, object] = {}
+        any_sec = False
+        for k, v in obj.items():
+            red, had = _redact_json_values(v)
+            out_dict[k] = red
+            any_sec = any_sec or had
+        return out_dict, any_sec
+    return obj, False
+
+
+def find_duplicate_pairs(
+    entries: list[bmi.Entry],
+    token_stats: dict[str, dict[str, object]],
+    *,
+    threshold: float = HEALTH_DUP_THRESHOLD,
+    limit: int = HEALTH_DEFAULT_LIMIT,
+) -> list[dict[str, object]]:
+    """Zero-model active duplicate detector for the PA Memory Gardener routine."""
+    active = [e for e in entries if e.status == "active" and e.type != "project" and e.id]
+    if len(active) < 2:
+        return []
+
+    stemmed_stops = EN_STOPWORDS | {stem_en(w) for w in EN_STOPWORDS}
+
+    # Build lightweight inverted index over active metadata + title/summary tokens.
+    doc_toks: dict[str, set[str]] = {}
+    inv: dict[str, list[int]] = {}
+    for idx, entry in enumerate(active):
+        ts = token_stats.get(entry.id)
+        if ts and isinstance(ts.get("mc"), dict):
+            toks = set(ts["mc"].keys())  # type: ignore[union-attr]
+        else:
+            toks = set(tokenize_text(_meta_blob_for(entry), drop_stopwords=True))
+        toks = {t for t in toks if t not in stemmed_stops and len(t) >= 2}
+        doc_toks[entry.id] = toks
+        for tok in toks:
+            inv.setdefault(tok, []).append(idx)
+
+    n_docs = len(active)
+    pair_shared: dict[tuple[int, int], float] = {}
+    for tok, posting in inv.items():
+        if len(posting) < 2 or len(posting) > max(20, n_docs // 2):
+            continue
+        idf = math.log((n_docs - len(posting) + 0.5) / (len(posting) + 0.5) + 1.0)
+        for i_pos in range(len(posting)):
+            a = posting[i_pos]
+            for j_pos in range(i_pos + 1, len(posting)):
+                b = posting[j_pos]
+                key = (a, b) if a < b else (b, a)
+                pair_shared[key] = pair_shared.get(key, 0.0) + idf
+
+    scored: list[tuple[float, bmi.Entry, bmi.Entry, list[str]]] = []
+    for (i, j), idf_sum in pair_shared.items():
+        ea = active[i]
+        eb = active[j]
+        # Skip pairs already linked, contradicting, or in a supersede relationship.
+        if (
+            eb.id in ea.links
+            or ea.id in eb.links
+            or eb.id in ea.contradicts
+            or ea.id in eb.contradicts
+            or ea.supersedes == eb.id
+            or eb.supersedes == ea.id
+        ):
+            continue
+        ta = doc_toks[ea.id]
+        tb = doc_toks[eb.id]
+        union_len = max(1, len(ta | tb))
+        jaccard = len(ta & tb) / union_len
+        score = idf_sum * 12.0 + jaccard * 60.0
+        reasons: list[str] = []
+        shared_p = sorted(set(ea.projects) & set(eb.projects))
+        if shared_p:
+            score += 12.0 * len(shared_p)
+            reasons.append("project:" + ",".join(shared_p))
+        shared_t = sorted({t.lower() for t in ea.tags} & {t.lower() for t in eb.tags})
+        if shared_t:
+            score += 8.0 * len(shared_t)
+            reasons.append("tag:" + ",".join(shared_t[:3]))
+        if ea.type == eb.type:
+            score += 10.0
+            reasons.append(f"same-type:{ea.type}")
+        if score >= threshold:
+            reasons.append(f"overlap:{round(jaccard * 100)}%")
+            scored.append((round(score, 1), ea, eb, reasons))
+
+    scored.sort(key=lambda item: (-item[0], item[1].id, item[2].id))
+    return [
+        {
+            "score": sc,
+            "a": {"id": ea.id, "type": ea.type, "path": ea.path, "updated": ea.updated, "summary": ea.summary},
+            "b": {"id": eb.id, "type": eb.type, "path": eb.path, "updated": eb.updated, "summary": eb.summary},
+            "reasons": reasons,
+        }
+        for sc, ea, eb, reasons in scored[:limit]
+    ]
+
+
+def run_health(
+    *,
+    limit: int = HEALTH_DEFAULT_LIMIT,
+    dup_threshold: float = HEALTH_DUP_THRESHOLD,
+    as_of: str | None = None,
+    as_json: bool = False,
+    force_sync: bool = False,
+) -> int:
+    """Unified read-only health probe for Personal Agent (PA) Memory Gardener routines."""
+    if limit <= 0:
+        print("error: --limit must be a positive integer", file=sys.stderr)
+        return 2
+    ref_day: date | None = None
+    if as_of is not None:
+        if not bmi.valid_date(as_of):
+            print(f"error: --as-of must be a valid YYYY-MM-DD date; got `{as_of}`", file=sys.stderr)
+            return 2
+        ref_day = date.fromisoformat(as_of)
+
+    t0 = time.monotonic()
+    sync_line = sync_status(force=force_sync)
+    val_errors: list[str] = []
+    val_warnings: list[str] = []
+    entries = bmi.load_entries(val_errors, val_warnings)
+    bmi.validate_relations(entries, val_errors, val_warnings)
+    if val_errors:
+        print(f"[MEMORY {sync_line}] error: validation failed; cannot compute health:", file=sys.stderr)
+        for err in val_errors[:5]:
+            print(f"  - {err}", file=sys.stderr)
+        return 2
+    _, token_stats, _ = load_entries_with_cache(include_sessions=False)
+
+    groups = bmi.project_groups(entries)
+    stale_all = bmi.collect_stale(entries, today=ref_day)
+    stale_items = [
+        {
+            "priority": h.priority,
+            "label": h.label,
+            "id": h.entry.id,
+            "type": h.entry.type,
+            "path": h.entry.path,
+            "age_days": h.age_days,
+            "last_touch": h.last_touch,
+            "summary": h.entry.summary,
+            "reasons": h.reasons,
+        }
+        for h in stale_all[:limit]
+    ]
+    dup_pairs = find_duplicate_pairs(entries, token_stats, threshold=dup_threshold, limit=limit)
+    pin_overflows = bmi.pin_overflow_report(entries, groups)
+    bloated_projects = [
+        {
+            "slug": slug,
+            "active_count": sum(1 for m in members if m.status == "active"),
+            "total_visible": sum(1 for m in members if m.status != "archived"),
+        }
+        for slug, members in sorted(groups.items())
+        if sum(1 for m in members if m.status == "active") >= bmi.BLOAT_PROJECT_ACTIVE_THRESHOLD
+    ]
+    bloated_projects.sort(key=lambda x: (-int(x["active_count"]), str(x["slug"])))
+    sess_stats = bmi.collect_session_archive_stats(today=ref_day)
+    inbox_total, inbox_ready = pending_inbox_counts()
+    sync_needs_attention = sync_line.startswith(("DIVERGED", "STALE", "AHEAD"))
+
+    healthy = not any(
+        [
+            stale_all,
+            dup_pairs,
+            pin_overflows,
+            bloated_projects,
+            sess_stats["old_files"] > 0,
+            inbox_total > 0,
+            sync_needs_attention,
+        ]
+    )
+    payload: dict[str, object] = {
+        "healthy": healthy,
+        "as_of": (ref_day or date.today()).isoformat(),
+        "sync": sync_line,
+        "sync_attention": sync_needs_attention,
+        "inbox": {"total": inbox_total, "ready": inbox_ready},
+        "stale_total": len(stale_all),
+        "stale": stale_items,
+        "duplicates": dup_pairs,
+        "pin_overflow": pin_overflows,
+        "bloated_projects": bloated_projects,
+        "sessions_archive": sess_stats,
+        "total_active": sum(1 for e in entries if e.status == "active"),
+        "scan_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+    if as_json:
+        safe_payload, had_s = _redact_json_values(payload)
+        print(json.dumps(safe_payload, ensure_ascii=False, indent=2))
+        if had_s:
+            print("warning: secret-like string detected and redacted.", file=sys.stderr)
+        return 0
+
+    if healthy:
+        print(
+            f"[MEMORY {sync_line}] HEALTHY — 0 action items "
+            f"(active={payload['total_active']}, sessions={sess_stats['files']}, {payload['scan_ms']} ms)."
+        )
+        return 0
+
+    lines = [
+        f"[MEMORY {sync_line}] Health report (as of {payload['as_of']}, {payload['scan_ms']} ms):"
+    ]
+    if sync_needs_attention:
+        lines.append(f"- Sync attention: {sync_line}")
+    if inbox_total > 0:
+        lines.append(
+            f"- Inbox: {inbox_total} pending proposal(s) ({inbox_ready} verified & ready) — run `sh scripts/memory-inbox.sh list`"
+        )
+    if pin_overflows:
+        for ov in pin_overflows:
+            lines.append(
+                f"- Pin overflow: `{ov['lane']}` has {ov['pinned_count']} pinned items (L0 cap {ov['limit']})"
+            )
+    if bloated_projects:
+        for bp in bloated_projects[:limit]:
+            lines.append(
+                f"- Bloated project: `{bp['slug']}` has {bp['active_count']} active facts "
+                f"(threshold {bmi.BLOAT_PROJECT_ACTIVE_THRESHOLD}) — consider distilling old journals/decisions"
+            )
+    if stale_items:
+        lines.append(f"- Stale memories ({len(stale_all)} total, showing top {len(stale_items)}):")
+        for item in stale_items:
+            lines.append(
+                f"  * [{item['label']}] {item['id']} ({item['type']}, {item['age_days']}d idle) — {item['summary']}"
+            )
+    if dup_pairs:
+        lines.append(f"- Similar active pairs (potential duplicates / supersede candidates, top {len(dup_pairs)}):")
+        for pair in dup_pairs:
+            a = pair["a"]  # type: ignore[index]
+            b = pair["b"]  # type: ignore[index]
+            reasons = ", ".join(pair["reasons"])  # type: ignore[arg-type]
+            lines.append(f"  * {a['id']} <-> {b['id']} [score:{pair['score']}, {reasons}]")
+            lines.append(f"    A: {a['summary']} | B: {b['summary']}")
+    if sess_stats["old_files"] > 0:
+        lines.append(
+            f"- Cold archive: {sess_stats['old_files']} session note(s) older than {bmi.OLD_SESSION_DAYS}d "
+            f"(total {sess_stats['files']} files, {sess_stats['bytes']} bytes) — promote gems or compact yearly"
+        )
+    lines.append("Next: confirm actions with user, then apply via `sh scripts/memory-write.sh batch --commit`.")
+    safe_out, had_secret = redact_secrets("\n".join(lines))
+    print(safe_out)
+    if had_secret:
+        print("warning: secret-like string detected and redacted.", file=sys.stderr)
     return 0
 
 
@@ -1301,6 +1888,31 @@ def main(argv: list[str] | None = None) -> int:
         s_parser.add_argument("--sync", action="store_true", help="Bypass cache and sync immediately")
         s_args = s_parser.parse_args(args_list[1:])
         return run_stale(limit=s_args.limit, as_of=s_args.as_of, force_sync=s_args.sync)
+
+    if args_list and args_list[0] == "health":
+        h_parser = argparse.ArgumentParser(
+            prog="memory-ctx.sh health",
+            description="Unified read-only health probe for Personal Agent (PA) Memory Gardener routines",
+        )
+        h_parser.add_argument("--limit", type=int, default=HEALTH_DEFAULT_LIMIT, help="Max items per category (default 5)")
+        h_parser.add_argument(
+            "--dup-threshold",
+            dest="dup_threshold",
+            type=float,
+            default=HEALTH_DUP_THRESHOLD,
+            help="Minimum similarity score for duplicate pairs (default 55.0)",
+        )
+        h_parser.add_argument("--as-of", dest="as_of", metavar="YYYY-MM-DD", default=None, help="Reference date")
+        h_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+        h_parser.add_argument("--sync", action="store_true", help="Bypass cache and sync immediately")
+        h_args = h_parser.parse_args(args_list[1:])
+        return run_health(
+            limit=h_args.limit,
+            dup_threshold=h_args.dup_threshold,
+            as_of=h_args.as_of,
+            as_json=h_args.json,
+            force_sync=h_args.sync,
+        )
 
     parser = argparse.ArgumentParser(
         prog="memory-ctx.sh",

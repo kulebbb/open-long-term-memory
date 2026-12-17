@@ -430,6 +430,169 @@ class MemoryCtxTestCase(unittest.TestCase):
         # Entry A ("storage" contains "to") must not even be polluted into results by the stopword "to".
         self.assertNotIn("journal-2026-02-11-storage", res.stdout)
 
+    def test_bounded_startup_project_view_expanded_secrets_cache_and_top1_expand(self) -> None:
+        # 1. Seed 18 active decisions (1 pinned oldest) + 2 superseded + 12 journals in sample-app.
+        for i in range(1, 19):
+            pin_line = "pin: true\n" if i == 1 else ""
+            (self.mem / "decisions" / f"dec-2026-03-{i:02d}-item.md").write_text(
+                f"---\nid: dec-2026-03-{i:02d}-item\ntype: decision\nstatus: active\n"
+                f"created: 2026-03-{i:02d}\nupdated: 2026-03-{i:02d}\n{pin_line}"
+                f"author: test-agent\nprojects: [sample-app]\ntags: [scale]\n---\n\n"
+                f"# Decision item {i}\n\nConclusion: Scaling decision number {i} for query expansion.\n",
+                encoding="utf-8",
+            )
+        for i in range(1, 3):
+            (self.mem / "decisions" / f"dec-2026-02-{i:02d}-old.md").write_text(
+                f"---\nid: dec-2026-02-{i:02d}-old\ntype: decision\nstatus: superseded\n"
+                f"created: 2026-02-{i:02d}\nupdated: 2026-02-{i:02d}\n"
+                f"author: test-agent\nprojects: [sample-app]\n---\n\n"
+                f"# Superseded item {i}\n\nConclusion: Replaced earlier choice.\n",
+                encoding="utf-8",
+            )
+        for i in range(1, 13):
+            (self.mem / "journal" / f"journal-2026-03-{i:02d}-log.md").write_text(
+                f"---\nid: journal-2026-03-{i:02d}-log\ntype: journal\nstatus: active\n"
+                f"created: 2026-03-{i:02d}\nupdated: 2026-03-{i:02d}\n"
+                f"author: test-agent\nprojects: [sample-app]\n---\n\n"
+                f"# Log {i}\n\nConclusion: Routine journal {i}.\n",
+                encoding="utf-8",
+            )
+        subprocess.run(
+            [sys.executable, str(self.mem / "scripts" / "build_memory_index.py")],
+            cwd=self.mem,
+            check=True,
+            capture_output=True,
+        )
+
+        # Startup context caps project decisions (15) & journals (10), folds superseded, keeps pinned & open-loop.
+        work_git = self.root / "proj-work"
+        work_git.mkdir()
+        _init_git_repo(work_git)
+        _git(work_git, "remote", "add", "origin", "git@github.com:example-org/sample-web.git")
+        startup = self.run_ctx(str(work_git))
+        self.assertEqual(startup.returncode, 0, startup.stderr)
+        self.assertIn("open-example-wait", startup.stdout)
+        self.assertIn("dec-2026-03-01-item", startup.stdout)  # pinned oldest preserved
+        self.assertIn("2 superseded", startup.stdout)
+        self.assertIn("+2 more active", startup.stdout)
+        # On-disk full MOC still keeps superseded rows.
+        disk_moc = (self.mem / "moc" / "project-sample-app.md").read_text(encoding="utf-8")
+        self.assertIn("dec-2026-02-01-old", disk_moc)
+
+        # 2. Query with >3 hits still auto-expands Top-1 AND populates disposable .git/memory-ctx-index.json.
+        q_many = self.run_ctx("query", "scaling", "decision")
+        self.assertEqual(q_many.returncode, 0, q_many.stderr)
+        self.assertIn("=== [dec-2026-", q_many.stdout)
+        self.assertIn("Additional candidates (L1 summaries)", q_many.stdout)
+        cache_path = self.mem / ".git" / "memory-ctx-index.json"
+        self.assertTrue(cache_path.is_file())
+
+        # Corrupt cache falls back cleanly and refreshes automatically.
+        cache_path.write_text("{broken json", encoding="utf-8")
+        q_recover = self.run_ctx("query", "scaling", "decision")
+        self.assertEqual(q_recover.returncode, 0, q_recover.stderr)
+        self.assertIn("=== [dec-2026-", q_recover.stdout)
+
+        # 3. Expanded secret patterns (DB URL, PEM header, Google AIza ending with '-', Alibaba LTAI) are redacted.
+        (self.mem / "journal" / "journal-2026-03-25-secrets.md").write_text(
+            "---\nid: journal-2026-03-25-secrets\ntype: journal\nstatus: active\n"
+            "created: 2026-03-25\nupdated: 2026-03-25\nauthor: test-agent\nprojects: [sample-app]\n"
+            "tags: [sec-audit]\n---\n\n# Expanded secrets\n\n"
+            "DB: postgres://admin:supersecret@db.example.com:5432/prod\n"
+            "Google: AIzaSyDummyKey123456789012345678901234-\n"
+            "Aliyun: LTAI5tDummyKey12345678\n"
+            "Key: -----BEGIN RSA PRIVATE KEY-----\n",
+            encoding="utf-8",
+        )
+        q_sec = self.run_ctx("query", "sec-audit")
+        self.assertEqual(q_sec.returncode, 0)
+        self.assertNotIn("supersecret", q_sec.stdout)
+        self.assertNotIn("AIzaSyDummy", q_sec.stdout)
+        self.assertNotIn("LTAI5tDummy", q_sec.stdout)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", q_sec.stdout)
+        self.assertGreaterEqual(q_sec.stdout.count("[REDACTED_SECRET]"), 4)
+
+        # 4. Warm cache preserves English prefix match ('kube' -> 'kubernetes') and 3+ char CJK phrase match.
+        (self.mem / "journal" / "journal-2026-03-26-k8s-cjk.md").write_text(
+            "---\nid: journal-2026-03-26-k8s-cjk\ntype: journal\nstatus: active\n"
+            "created: 2026-03-26\nupdated: 2026-03-26\nauthor: test-agent\nprojects: [sample-app]\n---\n\n"
+            "# Infra notes\n\nConclusion: Deploy workloads on kubernetes and 使用腾讯云对象存储服务.\n",
+            encoding="utf-8",
+        )
+        # First query populates cache; second query reads warm cache.
+        self.assertEqual(self.run_ctx("query", "workloads").returncode, 0)
+        q_prefix = self.run_ctx("query", "kube")
+        self.assertEqual(q_prefix.returncode, 0, q_prefix.stderr)
+        self.assertIn("journal-2026-03-26-k8s-cjk", q_prefix.stdout)
+        q_cjk = self.run_ctx("query", "对象存储")
+        self.assertEqual(q_cjk.returncode, 0, q_cjk.stderr)
+        self.assertIn("journal-2026-03-26-k8s-cjk", q_cjk.stdout)
+
+    def test_health_probe_detects_duplicates_pin_overflow_old_sessions_and_healthy_state(self) -> None:
+        # Clean repo as of 2026-01-16 should report HEALTHY.
+        h_clean = self.run_ctx("health", "--as-of", "2026-01-16", "--json")
+        self.assertEqual(h_clean.returncode, 0, h_clean.stderr)
+        clean_data = json.loads(h_clean.stdout)
+        self.assertTrue(clean_data["healthy"])
+
+        # Add a near-duplicate of dec-2026-01-16-auth, 16 pinned global profiles (overflow >15),
+        # an old >365d cold-archive session note, and a stale note whose summary ends with a DB URL.
+        (self.mem / "decisions" / "dec-2026-01-17-auth-dup.md").write_text(
+            "---\nid: dec-2026-01-17-auth-dup\ntype: decision\nstatus: active\n"
+            "created: 2026-01-17\nupdated: 2026-01-17\nauthor: test-agent\n"
+            "projects: [sample-app]\ntags: [auth, oauth]\nrecall_hint: \"login flow oauth\"\n---\n\n"
+            "# Sample App OAuth choice duplicate\n\n"
+            "Conclusion: Use PKCE OAuth with short-lived access tokens for login.\n",
+            encoding="utf-8",
+        )
+        (self.mem / "journal" / "journal-2026-01-05-stale-db.md").write_text(
+            "---\nid: journal-2026-01-05-stale-db\ntype: journal\nstatus: active\n"
+            "created: 2026-01-05\nupdated: 2026-01-05\nreview_after: 2026-02-01\nauthor: test-agent\n"
+            "projects: [sample-app]\n---\n\n# Stale DB note\n\n"
+            "Conclusion: Legacy endpoint postgres://admin:secretpass@db.example.com/app\n",
+            encoding="utf-8",
+        )
+        for i in range(1, 17):
+            (self.mem / "profile" / f"profile-pin-{i:02d}.md").write_text(
+                f"---\nid: profile-pin-{i:02d}\ntype: profile\nstatus: active\n"
+                f"created: 2026-01-10\nupdated: 2026-01-{i:02d}\npin: true\nauthor: user\n---\n\n"
+                f"# Pinned topic {i}\n\nConclusion: Standing rule {i}.\n",
+                encoding="utf-8",
+            )
+        old_sess_dir = self.mem / "sessions" / "2024-01"
+        old_sess_dir.mkdir(parents=True, exist_ok=True)
+        (old_sess_dir / "session-2024-01-10-old-links.md").write_text(
+            "---\nid: session-2024-01-10-old-links\ntype: session\ndate: 2024-01-10\nauthor: test-agent\n---\n\n"
+            "# Old links\n\n- Old reference.\n",
+            encoding="utf-8",
+        )
+
+        h_bad = self.run_ctx("health", "--as-of", "2026-03-01", "--json")
+        self.assertEqual(h_bad.returncode, 0, h_bad.stderr)
+        self.assertNotIn("secretpass", h_bad.stdout)
+        data = json.loads(h_bad.stdout)
+        self.assertFalse(data["healthy"])
+        self.assertGreaterEqual(len(data["duplicates"]), 1)
+        dup_ids = {data["duplicates"][0]["a"]["id"], data["duplicates"][0]["b"]["id"]}
+        self.assertEqual(dup_ids, {"dec-2026-01-16-auth", "dec-2026-01-17-auth-dup"})
+        self.assertEqual(len(data["pin_overflow"]), 1)
+        self.assertEqual(data["pin_overflow"][0]["lane"], "topics")
+        self.assertEqual(data["sessions_archive"]["old_files"], 1)
+        self.assertGreaterEqual(data["stale_total"], 1)
+
+        # Year-month pruning skips sessions/2024-01 when --since 2025-01 is set.
+        q_pruned = self.run_ctx("query", "reference", "--include-sessions", "--since", "2025-01-01")
+        self.assertNotIn("session-2024-01-10-old-links", q_pruned.stdout)
+
+        # Schema-broken file causes health to fail (exit 2) rather than silently ignoring corruption.
+        (self.mem / "journal" / "journal-2026-01-20-broken.md").write_text(
+            "---\nid: journal-2026-01-20-broken\ntype: invalid-type\nstatus: active\n"
+            "created: 2026-01-20\nupdated: 2026-01-20\nauthor: test-agent\n---\n\n# Broken\n",
+            encoding="utf-8",
+        )
+        h_broken = self.run_ctx("health", "--as-of", "2026-03-01")
+        self.assertEqual(h_broken.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

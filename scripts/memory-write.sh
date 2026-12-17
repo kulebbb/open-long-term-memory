@@ -7,6 +7,7 @@
 #   sh scripts/memory-write.sh archive <id> [--note "<reason>"] [--commit -m "<msg>"]
 #   sh scripts/memory-write.sh verify <id> [--date YYYY-MM-DD] [--review-after DATE|never|clear] [--commit -m "<msg>"]
 #   sh scripts/memory-write.sh session --slug <slug> --author <name> [--date YYYY-MM-DD] --body-file - [--commit -m "<msg>"]
+#   sh scripts/memory-write.sh rename-project <old-slug> <new-slug> [--commit -m "<msg>"]
 set -u
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"

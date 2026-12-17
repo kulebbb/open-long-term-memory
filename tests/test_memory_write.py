@@ -637,6 +637,138 @@ class MemoryWriteTestCase(unittest.TestCase):
         self.assertTrue((self.mem / "journal" / "journal-2026-04-03-local-ok.md").exists())
         self.assertEqual(_git(self.mem, "status", "--porcelain").stdout.strip(), "")
 
+    def test_reject_similar_and_atomic_rename_project(self) -> None:
+        # 1. Seed a decision, then test --reject-similar blocks near-duplicate creation cleanly (exit 3).
+        r_seed = self.run_write(
+            "upsert",
+            "--id", "dec-2026-05-01-cache-redis",
+            "--type", "decision",
+            "--author", "codex",
+            "--projects", "sample-app",
+            "--tags", "cache,redis",
+            "--links", "project-sample-app",
+            "--title", "Use Redis for session cache",
+            "--body", "Conclusion: Use Redis cluster for distributed session caching.",
+            "--session-note", "- Redis sizing notes for sample-app.",
+            "--session-slug", "redis-sizing",
+            "--commit", "-m", "memory(decision): seed redis cache",
+        )
+        self.assertEqual(r_seed.returncode, 0, r_seed.stderr)
+
+        r_dup = self.run_write(
+            "upsert",
+            "--id", "dec-2026-05-02-cache-redis-dup",
+            "--type", "decision",
+            "--author", "codex",
+            "--projects", "sample-app",
+            "--tags", "cache,redis",
+            "--reject-similar",
+            "--title", "Use Redis for session cache",
+            "--body", "Conclusion: Use Redis cluster for distributed session caching.",
+        )
+        self.assertEqual(r_dup.returncode, 3)
+        self.assertIn("dec-2026-05-01-cache-redis", r_dup.stderr)
+        self.assertFalse((self.mem / "decisions" / "dec-2026-05-02-cache-redis-dup.md").exists())
+
+        # --reject-similar + --no-dup-check is rejected as contradictory.
+        r_conflict = self.run_write(
+            "upsert",
+            "--id", "dec-2026-05-02-conflict",
+            "--type", "decision",
+            "--author", "codex",
+            "--projects", "sample-app",
+            "--reject-similar",
+            "--no-dup-check",
+            "--body", "Conclusion: Contradictory flags.",
+        )
+        self.assertEqual(r_conflict.returncode, 2)
+
+        # 2. Expanded secret blocking (e.g. credentialed postgres URL) refuses write upfront.
+        r_db_sec = self.run_write(
+            "upsert",
+            "--id", "journal-2026-05-02-db-leak",
+            "--type", "journal",
+            "--author", "codex",
+            "--projects", "sample-app",
+            "--body", "Conclusion: Connect via postgres://user:pass123@db.example.com/app",
+        )
+        self.assertEqual(r_db_sec.returncode, 2)
+        self.assertFalse((self.mem / "journal" / "journal-2026-05-02-db-leak.md").exists())
+
+        # 2b. Seed a file with block-list comments & inline comment on supersedes to verify YAML-safe rewrite.
+        comment_file = self.mem / "journal" / "journal-2026-05-02-commented-refs.md"
+        comment_file.write_text(
+            "---\n"
+            "id: journal-2026-05-02-commented-refs\n"
+            "type: journal\n"
+            "status: active\n"
+            "created: 2026-05-02\n"
+            "updated: 2026-05-02\n"
+            "author: codex\n"
+            "projects:\n"
+            "  # primary project\n"
+            "  - sample-app # main slug\n"
+            "supersedes: project-sample-app # legacy ref\n"
+            "---\n\n# Commented refs\n\nConclusion: Preserve YAML comments during rename.\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(self.mem / "scripts" / "build_memory_index.py")],
+            cwd=self.mem,
+            check=True,
+            capture_output=True,
+        )
+        # Refuse --commit when unrelated unstaged memory files exist.
+        r_dirty = self.run_write(
+            "rename-project",
+            "sample-app",
+            "sample-v2",
+            "--commit", "-m", "memory(project): should reject dirty tree",
+        )
+        self.assertEqual(r_dirty.returncode, 2)
+        self.assertTrue((self.mem / "projects" / "sample-app").is_dir())
+        _git(self.mem, "add", "-A")
+        _git(self.mem, "commit", "-m", "seed commented refs")
+
+        # 3. Atomic rename-project moves directory, rewrites project slug + primary ID + links + sessions, and commits.
+        r_ren = self.run_write(
+            "rename-project",
+            "sample-app",
+            "sample-v2",
+            "--commit", "-m", "memory(project): rename sample-app to sample-v2",
+            "--json",
+        )
+        self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+        ren_data = json.loads(r_ren.stdout)
+        self.assertEqual(ren_data["old_slug"], "sample-app")
+        self.assertEqual(ren_data["new_slug"], "sample-v2")
+        self.assertTrue(ren_data["committed"])
+
+        self.assertFalse((self.mem / "projects" / "sample-app").exists())
+        self.assertTrue((self.mem / "projects" / "sample-v2" / "project-sample-v2.md").is_file())
+        self.assertFalse((self.mem / "moc" / "project-sample-app.md").exists())
+        self.assertTrue((self.mem / "moc" / "project-sample-v2.md").is_file())
+
+        dec_text = (self.mem / "decisions" / "dec-2026-05-01-cache-redis.md").read_text(encoding="utf-8")
+        self.assertIn("projects: [sample-v2]", dec_text)
+        self.assertIn("links: [project-sample-v2]", dec_text)
+        commented_text = comment_file.read_text(encoding="utf-8")
+        self.assertIn("# primary project", commented_text)
+        self.assertIn("- sample-v2", commented_text)
+        self.assertIn("supersedes: project-sample-v2", commented_text)
+        sess_files = list((self.mem / "sessions").rglob("*.md"))
+        self.assertTrue(any("projects: [sample-v2]" in p.read_text(encoding="utf-8") for p in sess_files))
+
+        chk = subprocess.run(
+            [sys.executable, str(self.mem / "scripts" / "build_memory_index.py"), "--check"],
+            cwd=self.mem,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        self.assertEqual(_git(self.mem, "status", "--porcelain").stdout.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

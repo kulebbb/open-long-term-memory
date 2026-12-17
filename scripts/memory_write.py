@@ -11,6 +11,7 @@ Usage:
   python3 scripts/memory_write.py archive <id> [--note "<reason>"] [--commit -m "<msg>"]
   python3 scripts/memory_write.py verify <id> [--date YYYY-MM-DD] [--review-after DATE|never|clear] [--commit -m "<msg>"]
   python3 scripts/memory_write.py session --slug <slug> --author <name> [--date YYYY-MM-DD] ...
+  python3 scripts/memory_write.py rename-project <old-slug> <new-slug> [--commit -m "<msg>"]
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ TYPE_DIRS = {
 }
 DUP_LIMIT = 3
 SUGGEST_LIMIT = 3
+STRICT_DUP_SCORE = 60.0
 
 
 def normalize_single_line(value: str) -> str:
@@ -386,6 +388,7 @@ BATCH_TOP_KEYS = {
     "all_memory",
     "no_index",
     "no_dup_check",
+    "reject_similar",
 }
 BATCH_UPSERT_KEYS = {
     "op",
@@ -529,10 +532,11 @@ def find_similar_active(
             "type": entry.type,
             "path": entry.path,
             "updated": entry.updated,
+            "score": round(score, 1),
             "reasons": reasons,
             "summary": entry.summary,
         }
-        for _, entry, reasons in scored[:DUP_LIMIT]
+        for score, entry, reasons in scored[:DUP_LIMIT]
     ]
 
 
@@ -789,6 +793,8 @@ def cmd_upsert(args: argparse.Namespace) -> int:
 
         if args.commit and not (args.message or "").strip():
             raise ValueError("--commit requires -m \"<message>\"")
+        if args.reject_similar and args.no_dup_check:
+            raise ValueError("--reject-similar cannot be combined with --no-dup-check")
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -878,6 +884,21 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             if not args.no_dup_check
             else []
         )
+        if args.reject_similar and dest_backup is None and not supersedes:
+            blocking = [
+                item
+                for item in similar
+                if float(item.get("score", 0.0)) >= STRICT_DUP_SCORE
+                and "text" in (item.get("reasons") or [])
+            ]
+            if blocking:
+                desc = "; ".join(f"{x['id']} ({x['type']}, score:{x['score']})" for x in blocking)
+                return 3, {
+                    "error": (
+                        f"aborted by --reject-similar: highly similar active record(s) exist: {desc}. "
+                        "Use --update, --append-update, or --supersedes instead."
+                    )
+                }
 
         # Write target, optional superseded target, and optional piggyback session note atomically.
         session_info: tuple[str, Path, str | None, bool, int] | None = None
@@ -1318,6 +1339,7 @@ def _normalize_batch_ops(
         "all_memory": _parse_json_bool(payload, "all_memory", default=False),
         "no_index": _parse_json_bool(payload, "no_index", default=False),
         "no_dup_check": _parse_json_bool(payload, "no_dup_check", default=False),
+        "reject_similar": _parse_json_bool(payload, "reject_similar", default=False),
         "message": _parse_json_str(payload, "message"),
     }
 
@@ -1544,9 +1566,12 @@ def cmd_batch(args: argparse.Namespace) -> int:
         do_all_memory = bool(args.all_memory or opts["all_memory"])
         do_no_index = bool(args.no_index or opts["no_index"])
         do_no_dup_check = bool(args.no_dup_check or opts["no_dup_check"])
+        do_reject_similar = bool(args.reject_similar or opts["reject_similar"])
         commit_message = (args.message or "").strip() or str(opts["message"] or "").strip()
         if do_commit and not commit_message:
             raise ValueError('--commit requires -m "<message>" or JSON "message"')
+        if do_reject_similar and do_no_dup_check:
+            raise ValueError("--reject-similar cannot be combined with --no-dup-check")
     except (ValueError, json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1736,6 +1761,24 @@ def cmd_batch(args: argparse.Namespace) -> int:
                             )
                             if s["id"] != supersedes
                         ]
+                        if do_reject_similar and current_text is None and not supersedes:
+                            blocking = [
+                                item
+                                for item in sim
+                                if float(item.get("score", 0.0)) >= STRICT_DUP_SCORE
+                                and "text" in (item.get("reasons") or [])
+                            ]
+                            if blocking:
+                                _rollback_files_and_index(
+                                    list(backups_map.items()), created_dirs, touched_rels, restore_index=index_touched
+                                )
+                                desc = "; ".join(f"{x['id']} ({x['type']}, score:{x['score']})" for x in blocking)
+                                return 3, {
+                                    "error": (
+                                        f"aborted by --reject-similar on `{target_id}`: highly similar active "
+                                        f"record(s) exist: {desc}."
+                                    )
+                                }
                         if sim:
                             similar_hints[target_id] = sim
 
@@ -1949,6 +1992,344 @@ def cmd_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _replace_frontmatter_refs(
+    raw_text: str,
+    *,
+    old_slug: str,
+    new_slug: str,
+    old_proj_id: str | None = None,
+    new_proj_id: str | None = None,
+    rename_self_id: bool = False,
+) -> tuple[str, bool]:
+    """Safely rewrite project slug and primary project ID references inside YAML frontmatter."""
+    match = bmi.FM_RE.match(raw_text)
+    if not match:
+        return raw_text, False
+    fm_lines = match.group(1).splitlines()
+    new_lines: list[str] = []
+    changed = False
+    i = 0
+
+    def _replace_list(items: list[str], old_val: str, new_val: str) -> tuple[list[str], bool]:
+        if old_val not in items:
+            return items, False
+        out: list[str] = []
+        for item in items:
+            rep = new_val if item == old_val else item
+            if rep not in out:
+                out.append(rep)
+        return out, True
+
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            new_lines.append(line)
+            i += 1
+            continue
+
+        key, raw_val = stripped.split(":", 1)
+        key_clean = key.strip()
+
+        if rename_self_id and key_clean == "id" and old_proj_id and new_proj_id:
+            if bmi.parse_value(raw_val) == old_proj_id:
+                new_lines.append(f"id: {new_proj_id}")
+                changed = True
+                i += 1
+                continue
+
+        if key_clean == "supersedes" and old_proj_id and new_proj_id:
+            if bmi.parse_value(raw_val) == old_proj_id:
+                new_lines.append(f"supersedes: {new_proj_id}")
+                changed = True
+                i += 1
+                continue
+
+        target_pair: tuple[str, str] | None = None
+        if key_clean == "projects":
+            target_pair = (old_slug, new_slug)
+        elif key_clean in {"links", "contradicts"} and old_proj_id and new_proj_id:
+            target_pair = (old_proj_id, new_proj_id)
+
+        if target_pair is not None:
+            o_val, n_val = target_pair
+            parsed = bmi.parse_value(raw_val)
+            if isinstance(parsed, list):
+                replaced, did = _replace_list([str(x) for x in parsed], o_val, n_val)
+                if did:
+                    new_lines.append(f"{key_clean}: {format_inline_list(replaced)}")
+                    changed = True
+                else:
+                    new_lines.append(line)
+                i += 1
+                continue
+            if parsed is None and (not raw_val.strip() or raw_val.strip().startswith("#")):
+                # Block list: preserve interleaved blank or `#` comment lines.
+                raw_block: list[tuple[str, str | None]] = []
+                j = i + 1
+                while j < len(fm_lines):
+                    b_line = fm_lines[j]
+                    b_strip = b_line.strip()
+                    if b_strip.startswith("- "):
+                        b_val = bmi.parse_value(b_strip[2:])
+                        raw_block.append((b_line, "" if b_val is None else str(b_val)))
+                        j += 1
+                    elif not b_strip or b_strip.startswith("#"):
+                        raw_block.append((b_line, None))
+                        j += 1
+                    else:
+                        break
+                # Trim trailing blank/comment lines that belong to the next key rather than this block.
+                while raw_block and raw_block[-1][1] is None:
+                    raw_block.pop()
+                    j -= 1
+                item_vals = [v for _, v in raw_block if v is not None]
+                replaced, did = _replace_list(item_vals, o_val, n_val)
+                if did:
+                    new_lines.append(line)
+                    seen_emitted: set[str] = set()
+                    for orig_b, maybe_val in raw_block:
+                        if maybe_val is None:
+                            new_lines.append(orig_b)
+                            continue
+                        rep = n_val if maybe_val == o_val else maybe_val
+                        if rep in seen_emitted:
+                            continue
+                        seen_emitted.add(rep)
+                        indent = orig_b[: len(orig_b) - len(orig_b.lstrip())]
+                        new_lines.append(f"{indent}- {sanitize_scalar(rep)}")
+                    changed = True
+                else:
+                    new_lines.append(line)
+                    for orig_b, _ in raw_block:
+                        new_lines.append(orig_b)
+                i = j
+                continue
+            if isinstance(parsed, str) and parsed == o_val:
+                new_lines.append(f"{key_clean}: {sanitize_scalar(n_val)}")
+                changed = True
+                i += 1
+                continue
+
+        new_lines.append(line)
+        i += 1
+
+    if not changed:
+        return raw_text, False
+    return "---\n" + "\n".join(new_lines) + "\n---\n" + raw_text[match.end() :], True
+
+
+def cmd_rename_project(args: argparse.Namespace) -> int:
+    """Atomically rename `projects/<old>` to `projects/<new>` and rewrite all references."""
+    t0 = time.monotonic()
+    old_slug = args.old_slug.strip()
+    new_slug = args.new_slug.strip()
+    try:
+        if not bmi.ID_RE.match(old_slug) or not bmi.ID_RE.match(new_slug):
+            raise ValueError("project slugs must use lowercase letters, digits, and hyphens")
+        if old_slug == new_slug:
+            raise ValueError("old-slug and new-slug must be different")
+        if args.commit and not (args.message or "").strip():
+            raise ValueError('--commit requires -m "<message>"')
+        old_dir = _assert_safe_repo_path(("projects", old_slug))
+        new_dir = _assert_safe_repo_path(("projects", new_slug))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    def _execute() -> tuple[int, dict[str, object]]:
+        if not old_dir.is_dir():
+            raise ValueError(f"source project directory `projects/{old_slug}` does not exist")
+        if new_dir.exists():
+            raise ValueError(f"target project directory `projects/{new_slug}` already exists")
+
+        errors: list[str] = []
+        warnings: list[str] = []
+        entries = bmi.load_entries(errors, warnings)
+        by_id = {e.id: e for e in entries if e.id}
+
+        old_primary_id = f"project-{old_slug}"
+        new_primary_id = f"project-{new_slug}"
+        old_primary_file = old_dir / f"{old_primary_id}.md"
+        rename_primary = old_primary_file.is_file() and not old_primary_file.is_symlink()
+        if rename_primary:
+            if new_primary_id in by_id:
+                raise ValueError(f"cannot rename `{old_primary_id}` -> `{new_primary_id}`: target ID already exists")
+            existing_target = old_dir / f"{new_primary_id}.md"
+            if existing_target.exists() or existing_target.is_symlink():
+                raise ValueError(
+                    f"cannot rename `{old_primary_id}.md` -> `{new_primary_id}.md`: destination file already exists"
+                )
+        if args.commit:
+            dirty_mem = mcommit._unstaged_memory_files()
+            if dirty_mem:
+                raise ValueError(
+                    "unstaged memory file(s) exist before rename-project --commit; commit or stash them first: "
+                    + ", ".join(dirty_mem[:5])
+                )
+
+        visible = bmi.git_visible_files()
+        scan_dirs = list(bmi.CONTENT_DIRS) + [bmi.SESSIONS_DIR]
+        backups: list[tuple[Path, str | None]] = []
+        updated_rels: list[str] = []
+        moved_dir = False
+        renamed_primary_paths: tuple[Path, Path] | None = None
+        index_touched = False
+
+        def _rollback_rename(restore_index: bool = False) -> None:
+            for path, original in reversed(backups):
+                try:
+                    if original is not None and path.exists():
+                        path.write_text(original, encoding="utf-8")
+                except OSError:
+                    pass
+            if renamed_primary_paths is not None:
+                src_p, dst_p = renamed_primary_paths
+                if dst_p.exists() and not src_p.exists():
+                    try:
+                        dst_p.rename(src_p)
+                    except OSError:
+                        pass
+            if moved_dir and new_dir.exists() and not old_dir.exists():
+                try:
+                    new_dir.rename(old_dir)
+                except OSError:
+                    pass
+            if restore_index:
+                subprocess.run(
+                    ["git", "reset", "-q", "HEAD", "--", *mcommit._memory_dirs(), "INDEX.md", "moc"],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    check=False,
+                )
+                subprocess.run(
+                    [sys.executable, str(ROOT / "scripts" / "build_memory_index.py")],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    check=False,
+                )
+
+        try:
+            # 1. Move directory projects/<old> -> projects/<new> and rename primary project file if present.
+            old_dir.rename(new_dir)
+            moved_dir = True
+
+            if rename_primary:
+                moved_old_primary = new_dir / f"{old_primary_id}.md"
+                new_primary_file = new_dir / f"{new_primary_id}.md"
+                moved_old_primary.rename(new_primary_file)
+                renamed_primary_paths = (moved_old_primary, new_primary_file)
+
+            # 2. Rewrite frontmatter references across all content dirs and sessions/.
+            for dirname in scan_dirs:
+                base = ROOT / dirname
+                if base.is_symlink() or not base.is_dir():
+                    continue
+                for path in sorted(base.rglob("*.md")):
+                    if path.is_symlink() or path.name.startswith((".", "_")):
+                        continue
+                    rel = path.relative_to(ROOT).as_posix()
+                    # Newly moved files under projects/<new> won't yet be in pre-move `visible`, so allow them.
+                    in_new_dir = path.resolve().is_relative_to(new_dir.resolve())
+                    if not in_new_dir and visible is not None and rel not in visible:
+                        continue
+                    _assert_safe_repo_path(Path(rel).parts)
+                    orig = path.read_text(encoding="utf-8")
+                    is_self = rename_primary and path.resolve() == (new_dir / f"{new_primary_id}.md").resolve()
+                    rewritten, did_change = _replace_frontmatter_refs(
+                        orig,
+                        old_slug=old_slug,
+                        new_slug=new_slug,
+                        old_proj_id=old_primary_id if rename_primary else None,
+                        new_proj_id=new_primary_id if rename_primary else None,
+                        rename_self_id=is_self,
+                    )
+                    if did_change:
+                        backups.append((path, orig))
+                        path.write_text(rewritten, encoding="utf-8")
+                        updated_rels.append(rel)
+
+            # 3. Validate full repository relations before rebuilding index / committing.
+            v_errors: list[str] = []
+            v_warnings: list[str] = []
+            new_entries = bmi.load_entries(v_errors, v_warnings)
+            bmi.validate_relations(new_entries, v_errors, v_warnings)
+            if v_errors:
+                raise ValueError("validation failed after rename:\n  - " + "\n  - ".join(v_errors))
+
+            commit_msg = ""
+            if args.commit:
+                index_touched = True
+                stage_targets = [f"projects/{old_slug}", f"projects/{new_slug}"]
+                for urel in updated_rels:
+                    if urel not in stage_targets:
+                        stage_targets.append(urel)
+                res = mcommit.commit_and_sync(
+                    message=args.message,
+                    files=stage_targets,
+                    do_push=args.push,
+                    timeout=args.timeout,
+                    lock_already_held=True,
+                )
+                if not res.ok:
+                    if not res.committed:
+                        _rollback_rename(restore_index=True)
+                        return res.exit_code, {"error": res.message}
+                    return res.exit_code, {
+                        "error": (
+                            f"{res.message}\n"
+                            "note: local commit was created; worktree preserved without rollback."
+                        )
+                    }
+                commit_msg = res.message
+            else:
+                index_touched = True
+                ok_idx, idx_out = _rebuild_index_checked()
+                if not ok_idx:
+                    raise ValueError(f"index rebuild failed:\n{idx_out}")
+        except Exception:
+            _rollback_rename(restore_index=index_touched)
+            raise
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return 0, {
+            "old_slug": old_slug,
+            "new_slug": new_slug,
+            "renamed_primary_id": f"{old_primary_id} -> {new_primary_id}" if rename_primary else None,
+            "updated_files": updated_rels,
+            "committed": bool(args.commit),
+            "commit_result": commit_msg or None,
+            "elapsed_ms": elapsed_ms,
+        }
+
+    try:
+        with mcommit.write_lock(timeout=args.timeout):
+            code, payload = _execute()
+    except TimeoutError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 4
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if code != 0:
+        print(str(payload.get("error") or "rename-project failed"), file=sys.stderr)
+        return code
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    id_note = f" ({payload['renamed_primary_id']})" if payload["renamed_primary_id"] else ""
+    print(
+        f"RENAMED project `{old_slug}` -> `{new_slug}`{id_note} "
+        f"[{len(payload['updated_files'])} file(s) updated, {payload['elapsed_ms']}ms]"
+    )
+    if payload["commit_result"]:
+        print(payload["commit_result"])
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="memory-write.sh",
@@ -1990,6 +2371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--session-slug", default="", help="Slug for piggyback session note (default: --id)")
     # Index & commit controls
     p_up.add_argument("--no-dup-check", action="store_true", help="Skip active similarity hint scan")
+    p_up.add_argument("--reject-similar", action="store_true", help="Abort (exit 3) if a highly similar active record exists")
     p_up.add_argument("--no-index", action="store_true", help="Skip index rebuild when batching multiple writes")
     p_up.add_argument("--commit", action="store_true", help="Rebuild index and commit under write lock")
     p_up.add_argument("--all-memory", action="store_true", help="With --commit, stage all pending memory/session edits")
@@ -2048,6 +2430,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ba.add_argument("--input-file", default="-", help="JSON payload path (default: `-` reads stdin)")
     p_ba.add_argument("--no-dup-check", action="store_true", help="Skip active similarity hint scan")
+    p_ba.add_argument("--reject-similar", action="store_true", help="Abort (exit 3) if any new item has a highly similar active record")
     p_ba.add_argument("--no-index", action="store_true", help="Skip index rebuild when not committing")
     p_ba.add_argument("--commit", action="store_true", help="Rebuild index and commit all touched files under write lock")
     p_ba.add_argument("--all-memory", action="store_true", help="With --commit, stage all pending memory/session edits")
@@ -2056,6 +2439,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ba.add_argument("--timeout", type=int, default=DEFAULT_LOCK_TIMEOUT, help="Lock timeout in seconds")
     p_ba.add_argument("--json", action="store_true", help="Emit JSON result with latency/size metrics")
     p_ba.set_defaults(func=cmd_batch)
+
+    # rename-project
+    p_rp = sub.add_parser(
+        "rename-project",
+        help="Atomically rename projects/<old> to projects/<new> and rewrite all references",
+    )
+    p_rp.add_argument("old_slug", help="Existing project slug")
+    p_rp.add_argument("new_slug", help="New project slug")
+    p_rp.add_argument("--commit", action="store_true", help="Rebuild index and commit all renamed/updated files")
+    p_rp.add_argument("-m", "--message", default="", help="Commit message (required with --commit)")
+    p_rp.add_argument("--push", action="store_true", help="Push origin/main after commit")
+    p_rp.add_argument("--timeout", type=int, default=DEFAULT_LOCK_TIMEOUT, help="Lock timeout in seconds")
+    p_rp.add_argument("--json", action="store_true", help="Emit JSON result")
+    p_rp.set_defaults(func=cmd_rename_project)
 
     return parser
 

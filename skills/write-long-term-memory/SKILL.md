@@ -109,10 +109,11 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
   Conclusion: ...
   EOF
 
-  # archive / verify / standalone session:
+  # archive / verify / standalone session / project rename:
   sh scripts/memory-write.sh archive <id> [--note "..."] [--date YYYY-MM-DD] [--commit -m "..."]
   sh scripts/memory-write.sh verify  <id> [--date YYYY-MM-DD] [--review-after DATE|never|clear] [--commit -m "..."]
   sh scripts/memory-write.sh session --slug <slug> --author <agent-name> [--date YYYY-MM-DD] [--append] --body "..." [--commit -m "..."]
+  sh scripts/memory-write.sh rename-project <old-slug> <new-slug> --commit -m "memory(project): rename <old> to <new>"
   ```
 
 - **Optional cold-archive layer for high-value assistant outputs (`sessions/`):** keep the 6 main memory types concise and durable. When a session produces concrete assistant deliverables the user may recall later (recommended URLs, tool comparison tables, troubleshooting checklists, key commands), attach a compact 5–15 line note via the top-level `"session"` block in `batch`, `--session-note "..."` in `upsert` (zero extra tool turns), or standalone `sh scripts/memory-write.sh session`. Notes in `sessions/YYYY-MM/` are excluded from L0 (`INDEX.md` and `moc/radar.md`) and searched on demand via `memory-ctx.sh query --include-sessions`.
@@ -157,7 +158,7 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
      - **Separate event time (`occurred`) from recorded time (`created`):** set `occurred: YYYY-MM-DD` (or `YYYY-MM`) whenever a fact happened on a different day than it was recorded.
      - **Never erase dates inside `profile/`:** when adding a dated milestone or updating a quantity/state on an existing `profile` or `project`, use `--append-update` (dated changelog bullet) or link a dated `journal` instead of silently overwriting earlier history.
    - **State evolution vs contradiction:** when a newer fact replaces or updates an older one, use `--supersedes <old-id>` (which marks the old record `status: superseded`) or `--append-update`. Reserve `contradicts` strictly for unresolved same-time conflicts.
-   - **L0 radar hygiene (`pin: true`):** `moc/radar.md` caps each line to top active items; set `pin: true` only on high-frequency standing rules, core projects, or key people that must always stay in L0.
+   - **L0 radar hygiene (`pin: true`) & colloquial aliases (`recall_hint`):** `moc/radar.md` caps each line to top active items (15 people, 20 projects, 15 global topics); set `pin: true` only on high-frequency standing rules, core projects, or key people (exceeding the cap triggers an overflow warning). Put 2–3 natural colloquial synonyms or aliases in `recall_hint` (e.g., `"报价 价格 费用"` or `"deploy release rollout"`) so zero-model BM25 matches natural phrasing effortlessly. Pass `--reject-similar` when you want strict pre-write duplicate blocking.
    - **Anchors:** `decision` and `open-loop` should set at least one `projects` (`projects/<slug>/`) or `people` (`person` ID); otherwise they land in `moc/unfiled.md`.
    - **Repo mapping (`project` only):** set `repos: [owner/repo, ...]` when the Git remote or directory name differs from `<slug>` or a project spans multiple repos, so `memory-ctx.sh` auto-matches it.
    - **Closing an `open-loop`, superseding a `decision`, or writing back a confirmed stale audit (`sh scripts/memory-ctx.sh stale`):**

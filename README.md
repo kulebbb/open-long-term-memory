@@ -179,14 +179,16 @@ sh scripts/memory-ctx.sh "$PWD"
 # Progressive BM25 lookup (supports --all, --since/--until, --timeline, --snippets, --include-sessions)
 sh scripts/memory-ctx.sh query <term...>
 
-# Read-only stale memory audit & repository/L0 budget stats
+# Read-only PA health probe (Memory Gardener), stale audit & repository/L0 budget stats
+sh scripts/memory-ctx.sh health [--limit 5] [--json]
 sh scripts/memory-ctx.sh stale --limit 5
 sh scripts/memory-ctx.sh stats [--json]
 
-# Single-step or batch atomic write / supersede / archive / verify / optional sessions/ cold archive
+# Single-step or batch atomic write / supersede / archive / verify / sessions/ cold archive / project rename
 sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
 sh scripts/memory-write.sh batch --commit -m "memory(session): ..." < payload.json
 sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
+sh scripts/memory-write.sh rename-project <old-slug> <new-slug> --commit -m "memory(project): rename <old> to <new>"
 
 # Locked atomic commit (rebuilds index & self-heals generated-index rebase conflicts)
 sh scripts/memory-commit.sh -m "memory(decision): ..." <memory-files...>
