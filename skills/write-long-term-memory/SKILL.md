@@ -37,7 +37,35 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
 
 ## Write mode: direct commit vs candidate inbox (multi-agent isolation)
 
-- **Single interactive main session** (user is in the loop and verified the fact): write directly to the target file and commit via `sh scripts/memory-commit.sh -m "<message>" <files...>` (acquires `.memory-lock/`, prevents same-host write collisions, rebuilds the index, and auto-heals generated-index-only rebase conflicts).
+- **Single interactive main session** (user is in the loop and verified the fact): prefer the **single-step atomic CLI `scripts/memory-write.sh`** instead of multi-step manual file edits + `ls`/`rg` + `suggest-links` + `memory-commit`:
+
+  ```bash
+  # Create or update a memory in one locked call (checks duplicates, validates schema, updates index, commits)
+  sh scripts/memory-write.sh upsert \
+    --id dec-2026-01-18-example-stack --type decision --author <agent-name> \
+    --projects <slug> --occurred 2026-01-18 --tags <t1,t2> \
+    --recall-hint "<natural recall phrase>" \
+    --body-file - --commit -m "memory(decision): ..." <<'EOF'
+  # Decision title
+
+  Conclusion: ...
+  EOF
+
+  # Supersede an older fact in one call (automatically marks <old-id> status: superseded)
+  sh scripts/memory-write.sh upsert --id <new-id> --type decision --author <agent-name> \
+    --projects <slug> --supersedes <old-id> --body "..." --commit -m "memory(decision): supersede <old-id>"
+
+  # Append a dated update to an existing profile/project without erasing earlier timeline facts
+  sh scripts/memory-write.sh upsert --id <existing-id> --type profile --author <agent-name> \
+    --append-update "Acquired item B (total now N)" --commit -m "memory(profile): update <existing-id>"
+
+  # Batch multiple writes from one session: pass --no-index on intermediate calls, then --commit --all-memory on the last call.
+  # Close an open-loop or confirm a stale-audit item without touching `updated`:
+  sh scripts/memory-write.sh archive <id> --note "Completed in PR #12" --commit -m "memory(open-loop): archive <id>"
+  sh scripts/memory-write.sh verify <id> --date YYYY-MM-DD --commit -m "memory(verify): confirm <id>"
+  ```
+
+- **Optional cold-archive layer for high-value assistant outputs (`sessions/`):** keep the 6 main memory types concise and durable. When a session produces concrete assistant deliverables the user may recall later (recommended URLs, tool comparison tables, troubleshooting checklists, key commands), attach a compact 5–15 line note via `--session-note "..."` (piggybacked in the same `upsert` call with zero extra tool turns) or standalone `sh scripts/memory-write.sh session --slug <slug> --author <agent-name> --body-file - --commit -m "..."`. Notes in `sessions/YYYY-MM/` are excluded from L0 (`INDEX.md` and `moc/radar.md`) and searched on demand via `memory-ctx.sh query --include-sessions`.
 - **Parallel agents / subagents / worktree workers / unverified mid-task findings**: **never edit `main` directly.** Submit a candidate proposal to `.gitignore`d `inbox/` instead:
 
   ```bash
@@ -70,17 +98,23 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
    - `DIVERGED` -> run `sh scripts/memory-commit.sh --rebase-only` once (auto-heals generated-index-only conflicts; aborts cleanly on content conflicts for human resolution).
    - `SKIP` -> local copy mode; disclose it is not on shared `main`.
 
-2. **Draft or update the file (`SCHEMA.md`).**
+2. **Draft or update the file (`SCHEMA.md`) — prefer `scripts/memory-write.sh`.**
    - Filename must equal `<id>.md` (lowercase letters, digits, hyphens; globally unique).
-   - Required frontmatter: `id`, `type`, `status` (`active` | `superseded` | `archived`), `created`, `author`; also include `updated` and `recall_hint`.
+   - Required frontmatter: `id`, `type`, `status` (`active` | `superseded` | `archived`), `created`, `author`; also include `updated`, `recall_hint`, and optional `occurred` / `pin`.
    - **Signature (`author`) is mandatory:** `author: user` if dictated by the user; otherwise your stable agent short name (never generic `AI`, `assistant`, or `bot`).
+   - **Time hygiene (critical for temporal reasoning):**
+     - **Anchor relative dates to absolute dates:** whenever a conversation mentions *"yesterday"*, *"last weekend"*, *"two weeks ago"*, or *"next Tuesday"*, resolve it against the session date and write the absolute `YYYY-MM-DD` (e.g. `2026-03-11 (last weekend)`).
+     - **Separate event time (`occurred`) from recorded time (`created`):** set `occurred: YYYY-MM-DD` (or `YYYY-MM`) whenever a fact happened on a different day than it was recorded.
+     - **Never erase dates inside `profile/`:** when adding a dated milestone or updating a quantity/state on an existing `profile` or `project`, use `--append-update` (dated changelog bullet) or link a dated `journal` instead of silently overwriting earlier history.
+   - **State evolution vs contradiction:** when a newer fact replaces or updates an older one, use `--supersedes <old-id>` (which marks the old record `status: superseded`) or `--append-update`. Reserve `contradicts` strictly for unresolved same-time conflicts.
+   - **L0 radar hygiene (`pin: true`):** `moc/radar.md` caps each line to top active items; set `pin: true` only on high-frequency standing rules, core projects, or key people that must always stay in L0.
    - **Anchors:** `decision` and `open-loop` should set at least one `projects` (`projects/<slug>/`) or `people` (`person` ID); otherwise they land in `moc/unfiled.md`.
    - **Repo mapping (`project` only):** set `repos: [owner/repo, ...]` when the Git remote or directory name differs from `<slug>` or a project spans multiple repos, so `memory-ctx.sh` auto-matches it.
    - **Closing an `open-loop`, superseding a `decision`, or writing back a confirmed stale audit (`sh scripts/memory-ctx.sh stale`):**
-     - Completed or abandoned -> `status: archived` (update `updated: YYYY-MM-DD` and add a 1-line archive note).
-     - Overturned by a new decision -> create the new file with `supersedes: <old-id>` and set the old file to `status: superseded`.
+     - Completed or abandoned -> `sh scripts/memory-write.sh archive <id> --note "..." --commit -m "..."` (`status: archived`).
+     - Overturned by a new decision -> `sh scripts/memory-write.sh upsert ... --supersedes <old-id> --commit -m "..."`.
      - Temporary or paused decision -> optionally set `review_after: YYYY-MM-DD` so `--stale` surfaces it on schedule; if the user explicitly says not to ask again, set `review_after: never`.
-     - Stale audit item confirmed still valid as-is -> set/refresh `verified: YYYY-MM-DD` (**do not bump `updated`**, preserving true business-change recency; advance or clear any expired `review_after`). Never auto-archive without user confirmation.
+     - Stale audit item confirmed still valid as-is -> `sh scripts/memory-write.sh verify <id> --date YYYY-MM-DD --commit -m "..."` (**preserves `updated`**; pass `--review-after clear` or a future date if needed). Never auto-archive without user confirmation.
    - **Never edit `INDEX.md` or `moc/*.md` by hand** (including `moc/radar.md`).
 
 3. **Offer neighbours once (for new entries).**

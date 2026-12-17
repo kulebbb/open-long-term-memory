@@ -4,6 +4,7 @@ type: project
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD
+# pin: true                   # optional: pin core project in bounded L0 moc/radar.md & INDEX.md
 author: user
 tags: [example]
 projects: [example]

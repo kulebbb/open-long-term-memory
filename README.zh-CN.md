@@ -176,11 +176,16 @@ sh scripts/install-agent-skills.sh --agent codex --uninstall
 # 开工一步定位（匹配项目 MOC + 三行记忆雷达）
 sh scripts/memory-ctx.sh "$PWD"
 
-# 盘中渐进检索（加 --all 含已替代/已归档历史）
+# 盘中 BM25 渐进检索（支持 --all、--since/--until、--timeline、--snippets、--include-sessions）
 sh scripts/memory-ctx.sh query <关键词...>
 
-# 只读尘封记忆体检（周期巡检推荐加 --limit 5）
+# 只读尘封体检与仓库规模 / L0 预算统计
 sh scripts/memory-ctx.sh stale --limit 5
+sh scripts/memory-ctx.sh stats [--json]
+
+# 单步原子写入 / 替代 / 归档 / 复核 / 可选 sessions/ 冷归档
+sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
+sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
 
 # 内核锁原子提交（自动重建索引并自愈派生索引 rebase 冲突）
 sh scripts/memory-commit.sh -m "memory(decision): ..." <记忆文件...>
@@ -215,7 +220,8 @@ make check
 | `open-loops/` | 未完成事项及明确的关闭条件 |
 | `moc/` | 自动生成的内容地图（含 `moc/radar.md` 与 `moc/project-<slug>.md`） |
 | `skills/` | Agent 召回与写入工作流 |
-| `scripts/` | 索引生成、多机同步、`memory-ctx`、多 Agent `memory-inbox`、加锁 `memory-commit` 与 Skill 安装器 |
+| `scripts/` | 索引生成、多机同步、`memory-ctx`、单步写入 `memory-write`、多 Agent `memory-inbox`、加锁 `memory-commit` 与 Skill 安装器 |
+| `sessions/` | 可选冷归档目录（`sessions/YYYY-MM/`），记录高价值助手产物摘要，不进入 L0，按需用 `--include-sessions` 检索 |
 | `inbox/` | 被 `.gitignore` 忽略的本地候选提案池，供并行 Agent 隔离写入（按需创建） |
 | `templates/` | 可复制的 frontmatter 模板 |
 | `tests/` | 标准库测试套件 |

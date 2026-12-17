@@ -176,11 +176,16 @@ More detail: [Agent integration](docs/agent-integration.md).
 # One-step startup context (project MOC + 3-line memory radar)
 sh scripts/memory-ctx.sh "$PWD"
 
-# Progressive keyword lookup (add --all for superseded/archived history)
+# Progressive BM25 lookup (supports --all, --since/--until, --timeline, --snippets, --include-sessions)
 sh scripts/memory-ctx.sh query <term...>
 
-# Read-only stale memory audit (top 5 items for periodic review)
+# Read-only stale memory audit & repository/L0 budget stats
 sh scripts/memory-ctx.sh stale --limit 5
+sh scripts/memory-ctx.sh stats [--json]
+
+# Single-step atomic write / supersede / archive / verify / optional sessions/ cold archive
+sh scripts/memory-write.sh upsert --id <id> --type <type> --author <name> --body "..." --commit -m "memory(...): ..."
+sh scripts/memory-write.sh session --slug <slug> --author <name> --body "..." --commit -m "memory(session): ..."
 
 # Locked atomic commit (rebuilds index & self-heals generated-index rebase conflicts)
 sh scripts/memory-commit.sh -m "memory(decision): ..." <memory-files...>
@@ -215,7 +220,8 @@ The `pre-commit` hook rebuilds generated files whenever memory changes are commi
 | `open-loops/` | Unfinished work with explicit close conditions |
 | `moc/` | Generated maps of content (including `moc/radar.md` and `moc/project-<slug>.md`) |
 | `skills/` | Agent workflows for recall and write |
-| `scripts/` | Indexer, multi-host sync, `memory-ctx`, multi-agent `memory-inbox`, locked `memory-commit`, and Skill installer |
+| `scripts/` | Indexer, multi-host sync, `memory-ctx`, single-step `memory-write`, multi-agent `memory-inbox`, locked `memory-commit`, and Skill installer |
+| `sessions/` | Optional cold archive (`sessions/YYYY-MM/`) for concise assistant outputs, excluded from L0 and searched via `--include-sessions` |
 | `inbox/` | Local `.gitignore`d candidate proposal pool for parallel agents (created on demand) |
 | `templates/` | Copyable frontmatter templates |
 | `tests/` | Standard-library test suite |

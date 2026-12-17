@@ -294,8 +294,16 @@ def rebase_onto_origin_main() -> tuple[bool, str]:
         raise
 
 
+def _memory_dirs() -> list[str]:
+    dirs = list(bmi.CONTENT_DIRS)
+    sess = getattr(bmi, "SESSIONS_DIR", "")
+    if sess and sess not in dirs:
+        dirs.append(sess)
+    return [d for d in dirs if (ROOT / d).exists()]
+
+
 def _unstaged_memory_files() -> list[str]:
-    existing_dirs = [d for d in bmi.CONTENT_DIRS if (ROOT / d).exists()]
+    existing_dirs = _memory_dirs()
     if not existing_dirs:
         return []
     diff_out = _git(["diff", "--name-only", "--", *existing_dirs]).stdout.splitlines()
@@ -388,7 +396,7 @@ def commit_and_sync(
                     return CommitResult(False, False, False, False, 2, f"error: git add failed: {add_res.stderr.strip()}")
                 newly_staged = [f for f in sorted(norm_targets) if f not in pre_staged_set]
             elif stage_all_memory:
-                existing_dirs = [d for d in bmi.CONTENT_DIRS if (ROOT / d).exists()]
+                existing_dirs = _memory_dirs()
                 if existing_dirs:
                     add_res = _git(["add", "--", *existing_dirs])
                     if add_res.returncode != 0:
@@ -424,10 +432,14 @@ def commit_and_sync(
 
             add_idx = _git(["add", "INDEX.md", "moc"])
             if add_idx.returncode != 0:
+                _unstage_newly_added()
+                _git(["reset", "-q", "HEAD", "--", "INDEX.md", "moc"])
                 return CommitResult(False, False, False, False, 2, f"error: failed to stage index: {add_idx.stderr.strip()}")
 
             ci = _git(["commit", "-m", message.strip()])
             if ci.returncode != 0:
+                _unstage_newly_added()
+                _git(["reset", "-q", "HEAD", "--", "INDEX.md", "moc"])
                 detail = (ci.stderr or ci.stdout).strip()
                 return CommitResult(False, False, False, False, 2, f"error: git commit failed:\n{detail}")
             committed = True
