@@ -593,6 +593,70 @@ class MemoryCtxTestCase(unittest.TestCase):
         h_broken = self.run_ctx("health", "--as-of", "2026-03-01")
         self.assertEqual(h_broken.returncode, 2)
 
+    def test_cold_session_hint_on_non_empty_main_hits_and_cache_isolation(self) -> None:
+        # Seed a main memory + matching cold-archive session note sharing the topic "vase".
+        (self.mem / "profile" / "profile-diy-crafts.md").write_text(
+            "---\nid: profile-diy-crafts\ntype: profile\nstatus: active\n"
+            "created: 2026-02-01\nupdated: 2026-02-01\nauthor: test-agent\n"
+            "tags: [diy]\n---\n\n# DIY Crafts\n\nConclusion: Enjoys recycled paper vase crafts.\n",
+            encoding="utf-8",
+        )
+        sess_dir = self.mem / "sessions" / "2026-02"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        (sess_dir / "session-2026-02-01-newspaper-vase-sealant.md").write_text(
+            "---\nid: session-2026-02-01-newspaper-vase-sealant\ntype: session\n"
+            "date: 2026-02-01\nauthor: test-agent\ntags: [diy]\n---\n\n"
+            "# Newspaper Vase Sealant\n\n- Recommended Mod Podge sealant for newspaper vase.\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(self.mem / "scripts" / "build_memory_index.py")],
+            cwd=self.mem,
+            check=True,
+            capture_output=True,
+        )
+        _git(self.mem, "add", "-A")
+        _git(self.mem, "commit", "-q", "-m", "seed diy profile and cold session")
+
+        # 1. Default query matches main memory AND prints a 1-line Tip for the matching cold session.
+        q_default = self.run_ctx("query", "vase", "sealant")
+        self.assertEqual(q_default.returncode, 0, q_default.stderr)
+        self.assertIn("profile-diy-crafts", q_default.stdout)
+        self.assertIn("Tip: 1 matching cold-archive session note(s)", q_default.stdout)
+        self.assertIn("session-2026-02-01-newspaper-vase-sealant", q_default.stdout)
+        self.assertIn("--include-sessions", q_default.stdout)
+
+        # 2. Timeline mode also surfaces the cold-archive hint.
+        q_tl = self.run_ctx("query", "vase", "--timeline")
+        self.assertEqual(q_tl.returncode, 0, q_tl.stderr)
+        self.assertIn("Tip: 1 matching cold-archive session note(s)", q_tl.stdout)
+
+        # 3. Unrelated query that does not match any session note produces no noisy Tip.
+        q_other = self.run_ctx("query", "sample-app")
+        self.assertEqual(q_other.returncode, 0, q_other.stderr)
+        self.assertNotIn("matching cold-archive session note(s)", q_other.stdout)
+
+        # 4. --include-sessions expands/lists the session directly without printing the Tip.
+        q_inc = self.run_ctx("query", "vase", "sealant", "--include-sessions")
+        self.assertEqual(q_inc.returncode, 0, q_inc.stderr)
+        self.assertIn("Mod Podge", q_inc.stdout)
+        self.assertNotIn("Tip:", q_inc.stdout)
+
+        # 5. --type filter suppresses cold-session Tip; date-windowed query preserves full cache.
+        q_typed = self.run_ctx("query", "vase", "sealant", "--type", "profile")
+        self.assertEqual(q_typed.returncode, 0, q_typed.stderr)
+        self.assertNotIn("matching cold-archive session note(s)", q_typed.stdout)
+
+        q_win = self.run_ctx("query", "vase", "--since", "2026-02-01", "--until", "2026-02-28")
+        self.assertEqual(q_win.returncode, 0, q_win.stderr)
+        self.assertIn("Tip: 1 matching cold-archive session note(s)", q_win.stdout)
+
+        cache_path = self.mem / ".git" / "memory-ctx-index.json"
+        self.assertTrue(cache_path.is_file())
+        cache_files = json.loads(cache_path.read_text(encoding="utf-8")).get("files", {})
+        self.assertIn("profile/profile-diy-crafts.md", cache_files)
+        self.assertIn("sessions/2026-02/session-2026-02-01-newspaper-vase-sealant.md", cache_files)
+
 
 if __name__ == "__main__":
     unittest.main()

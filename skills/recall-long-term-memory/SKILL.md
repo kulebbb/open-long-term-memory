@@ -77,9 +77,9 @@ Never bulk-read a whole content directory.
 - Distinguish **event date** (`occurred`) from **recorded date** (`created`) when answering temporal ordering or duration questions; use `--timeline` and `--since`/`--until` instead of guessing from `updated`.
 - When facts evolve over time (e.g. a revised figure or an incremental addition/removal), prefer the latest dated record and compute the updated total from dated deltas rather than repeating an older snapshot verbatim.
 - If active records genuinely conflict at the same point in time without a declared relation, prefer the newer `updated` or `created` value and disclose the conflict.
-- When asked about a specific past assistant recommendation, URL, or list that is absent from main memory, retry with `--include-sessions` before concluding nothing was recorded.
+- When asked about a specific past assistant recommendation, URL, or list that is absent from main memory — or when `memory-ctx.sh query` prints a `Tip: ... matching cold-archive session note(s)` line — retry with `--include-sessions` before concluding nothing was recorded.
 - Never reproduce a secret if one appears. Warn the user and avoid repeating the value.
-- If nothing solid matches, say that no durable memory was found. Do not invent a fact.
+- If nothing solid matches a factual lookup, say that no durable memory was found and do not invent a fact. For open-ended advice or recommendation requests, apply any recalled user preferences and constraints directly to give actionable guidance rather than declining solely because no prior tip list was stored.
 
 ## Out of scope
 
