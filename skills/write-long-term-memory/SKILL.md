@@ -89,7 +89,7 @@ Check whether memory needs an update at **two mandatory checkpoints** — **(A) 
   EOF
   ```
 
-  *(All JSON keys use `snake_case` and unknown keys are rejected. In `writes`, `"op"` defaults to `"upsert"`; optional upsert keys include `supersedes`, `links`, `contradicts`, `repos`, `update: true`, `pin: true|false` [omit on update to preserve]; `"session"` is optional and writes to `sessions/YYYY-MM/` excluded from L0; later items in the same batch can `links`/`supersedes` IDs created earlier in the same batch.)*
+  *(All JSON keys use `snake_case` and unknown keys are rejected. In `writes`, `"op"` defaults to `"upsert"`; optional upsert keys include `supersedes`, `links`, `contradicts`, `repos`, `update: true`, `pin: true|false` [omit on update to preserve], `confirm_required: true|false`, and `status: "active"`. For `update: true` on an existing record, omitting `body`/`append_update` performs a metadata/relation-only merge that preserves the existing body; for `type: "project"`, omitting `projects` infers the slug from `id`. `"session"` is optional and writes to `sessions/YYYY-MM/` excluded from L0; later items in the same batch can `links`/`supersedes` IDs created earlier in the same batch. Bundle all durable writes, relation links, and the optional `session` note for one conversation into a single `batch --commit` call instead of splitting into multiple commits.)*
 
   **2) Single-item flags (when writing just 1 record):**
 

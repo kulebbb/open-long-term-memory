@@ -686,6 +686,7 @@ def _meta_blob_for(entry: bmi.Entry) -> str:
 def load_entries_with_cache(
     *,
     include_sessions: bool = False,
+    sessions_only: bool = False,
     since: str | None = None,
     until: str | None = None,
 ) -> tuple[list[bmi.Entry], dict[str, dict[str, object]], dict[str, tuple[str, str]]]:
@@ -839,14 +840,15 @@ def load_entries_with_cache(
             token_stats[entry.id] = {"mc": mc, "bc": bc, "blen": blen, "author": author}
             loaded_details[entry.id] = (author, body_stripped)
 
-    for dirname in bmi.CONTENT_DIRS:
-        base = ROOT / dirname
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*.md")):
-            _process_file(path, is_session=False)
+    if not sessions_only:
+        for dirname in bmi.CONTENT_DIRS:
+            base = ROOT / dirname
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*.md")):
+                _process_file(path, is_session=False)
 
-    if include_sessions:
+    if include_sessions or sessions_only:
         sess_base = ROOT / bmi.SESSIONS_DIR
         if sess_base.is_dir():
             since_ym = since[:7] if since and len(since) >= 7 else None
@@ -866,11 +868,14 @@ def load_entries_with_cache(
                 elif child.is_file() and child.suffix == ".md":
                     _process_file(child, is_session=True)
 
-    # Evict deleted main-memory paths from cache when doing a full main scan.
+    # Evict deleted paths from cache within the scanned scope only.
     if not (since or until):
         for stale_rel in list(cache.keys()):
             if stale_rel not in live_paths:
-                if not include_sessions and stale_rel.startswith(f"{bmi.SESSIONS_DIR}/"):
+                is_sess_rel = stale_rel.startswith(f"{bmi.SESSIONS_DIR}/")
+                if sessions_only and not is_sess_rel:
+                    continue
+                if not (include_sessions or sessions_only) and is_sess_rel:
                     continue
                 del cache[stale_rel]
                 dirty = True
@@ -1185,6 +1190,90 @@ def _parse_filter_types(raw_types: list[str] | None) -> set[str]:
     return result
 
 
+def _find_cold_session_hint(
+    clean_terms: list[str],
+    query_tokens: list[str],
+    *,
+    project_filter: str | None = None,
+    person_filter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> tuple[int, bmi.Entry] | None:
+    """Return `(hit_count, top_session_entry)` when cold-archive `sessions/` match a query."""
+    if not clean_terms:
+        return None
+    if not (ROOT / bmi.SESSIONS_DIR).is_dir():
+        return None
+    sess_entries, sess_stats_map, sess_details = load_entries_with_cache(
+        sessions_only=True,
+        since=since,
+        until=until,
+    )
+    if not sess_entries:
+        return None
+    proj_lower = project_filter.strip().lower() if project_filter else ""
+    person_lower = person_filter.strip().lower() if person_filter else ""
+    pool: list[bmi.Entry] = []
+    for entry in sess_entries:
+        if not entry.id:
+            continue
+        if proj_lower and proj_lower not in {p.lower() for p in entry.projects}:
+            continue
+        if person_lower and person_lower not in {p.lower() for p in entry.people}:
+            continue
+        if not matches_date_window(entry, since, until):
+            continue
+        pool.append(entry)
+    if not pool:
+        return None
+    scores, pinned = _compute_bm25_scores(
+        pool,
+        sess_details,
+        clean_terms,
+        query_tokens,
+        token_stats=sess_stats_map,
+    )
+    if not scores:
+        return None
+    by_id = {e.id: e for e in pool}
+    ranked = sorted(
+        scores,
+        key=lambda eid: (scores[eid], bmi.effective_date(by_id[eid]), by_id[eid].updated, eid),
+        reverse=True,
+    )
+    top_id = pinned[0] if pinned and pinned[0] in by_id else ranked[0]
+    return len(scores), by_id[top_id]
+
+
+def _print_cold_session_hint(
+    clean_terms: list[str],
+    query_tokens: list[str],
+    *,
+    project_filter: str | None = None,
+    person_filter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> bool:
+    """Print a 1-line cold-archive hint when `sessions/` match; returns whether secrets were redacted."""
+    sess_hint = _find_cold_session_hint(
+        clean_terms,
+        query_tokens,
+        project_filter=project_filter,
+        person_filter=person_filter,
+        since=since,
+        until=until,
+    )
+    if sess_hint is None:
+        return False
+    hit_count, top_sess = sess_hint
+    safe_top_sum, had_s = redact_secrets(top_sess.summary)
+    print(
+        f"Tip: {hit_count} matching cold-archive session note(s) in `sessions/` "
+        f"(top: `{top_sess.id}` — {safe_top_sum}); pass `--include-sessions` to search."
+    )
+    return had_s
+
+
 def run_query(
     terms: list[str],
     include_all: bool = False,
@@ -1373,6 +1462,15 @@ def run_query(
             )
         else:
             print(f"({len(chron_ids)} total match(es) in chronological order)")
+        if not include_sessions and clean_terms and not wanted_types:
+            secret_warned = secret_warned or _print_cold_session_hint(
+                clean_terms,
+                query_tokens,
+                project_filter=project_filter,
+                person_filter=person_filter,
+                since=since,
+                until=until,
+            )
         if secret_warned:
             print("warning: secret-like string detected and redacted; inspect and clean the source file.", file=sys.stderr)
         return 0
@@ -1447,6 +1545,16 @@ def run_query(
 
     for item in inactive_exact:
         print(f"Note: exact match `{item.id}` is `{item.status}`; pass `--all` to expand its body.")
+
+    if not include_sessions and clean_terms and not wanted_types:
+        secret_warned = secret_warned or _print_cold_session_hint(
+            clean_terms,
+            query_tokens,
+            project_filter=project_filter,
+            person_filter=person_filter,
+            since=since,
+            until=until,
+        )
 
     if secret_warned:
         print("warning: secret-like string detected and redacted; inspect and clean the source file.", file=sys.stderr)

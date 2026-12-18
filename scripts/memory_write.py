@@ -137,6 +137,17 @@ def _assert_safe_repo_path(rel_parts: tuple[str, ...]) -> Path:
     return resolved
 
 
+def _infer_project_slugs(mtype: str, target_id: str, projects: list[str]) -> list[str]:
+    """Infer a single project slug from `id` when `type=project` omits `projects`."""
+    if mtype != "project" or projects or not bmi.ID_RE.match(target_id):
+        return projects
+    if target_id.startswith("project-"):
+        stripped = target_id[len("project-") :]
+        if stripped and bmi.ID_RE.match(stripped):
+            return [stripped]
+    return [target_id]
+
+
 def target_path_for(mtype: str, target_id: str, projects: list[str]) -> Path:
     if mtype not in bmi.TYPES:
         raise ValueError(f"unsupported memory type: `{mtype}`")
@@ -229,6 +240,7 @@ def render_session_markdown(
     body: str,
     projects: list[str],
     tags: list[str],
+    people: list[str] | None = None,
     recall_hint: str = "",
 ) -> str:
     lines = [
@@ -240,6 +252,8 @@ def render_session_markdown(
     ]
     if projects:
         lines.append(f"projects: {format_inline_list(projects)}")
+    if people:
+        lines.append(f"people: {format_inline_list(people)}")
     if tags:
         lines.append(f"tags: {format_inline_list(tags)}")
     if recall_hint:
@@ -412,6 +426,8 @@ BATCH_UPSERT_KEYS = {
     "append_update",
     "update",
     "pin",
+    "confirm_required",
+    "status",
     "recall_hint",
     "source",
     "session_note",
@@ -422,12 +438,15 @@ BATCH_ARCHIVE_KEYS = {"op", "id", "date", "note"}
 BATCH_VERIFY_KEYS = {"op", "id", "date", "review_after"}
 BATCH_SESSION_KEYS = {
     "op",
+    "type",
+    "id",
     "slug",
     "author",
     "date",
     "title",
     "body",
     "projects",
+    "people",
     "tags",
     "recall_hint",
     "append",
@@ -586,6 +605,7 @@ def _write_or_append_session(
     note_body: str,
     projects: list[str],
     tags: list[str],
+    people: list[str] | None = None,
     recall_hint: str,
     append: bool,
 ) -> tuple[str, Path, str | None, bool, int]:
@@ -605,6 +625,7 @@ def _write_or_append_session(
             title=title or slug.replace("-", " ").title(),
             body=note_body,
             projects=projects,
+            people=people,
             tags=tags,
             recall_hint=recall_hint,
         )
@@ -636,6 +657,7 @@ def _build_upsert_markdown(
     verified_arg: str,
     review_after_arg: str,
     pin_setting: bool | None,
+    confirm_required_setting: bool | None = None,
     projects: list[str],
     people: list[str],
     tags: list[str],
@@ -655,8 +677,10 @@ def _build_upsert_markdown(
         preserved_review = str(old_fm.get("review_after") or "").strip()
         preserved_pin = str(old_fm.get("pin") or "").strip().lower() == "true"
         raw_confirm = old_fm.get("confirm_required")
-        if raw_confirm is not None and str(raw_confirm).strip().lower() in {"true", "false"}:
-            confirm_val: bool | None = str(raw_confirm).strip().lower() == "true"
+        if confirm_required_setting is not None:
+            confirm_val: bool | None = confirm_required_setting
+        elif raw_confirm is not None and str(raw_confirm).strip().lower() in {"true", "false"}:
+            confirm_val = str(raw_confirm).strip().lower() == "true"
         else:
             confirm_val = True if mtype in {"profile", "person"} else None
 
@@ -683,6 +707,15 @@ def _build_upsert_markdown(
             contradicts_use = _merge_unique(old_contradicts, contradicts)
             note_line = f"- [{eff_updated}] {normalize_single_line(append_update)}"
             final_body = append_dated_update_bullet(old_body, note_line)
+        elif not body_in:
+            # Metadata/relation-only update preserves body and merges list fields safely.
+            projects_use = _merge_unique(old_projects, projects)
+            people_use = _merge_unique(old_people, people)
+            tags_use = _merge_unique(old_tags, tags)
+            repos_use = _merge_unique(old_repos, repos)
+            links_use = _merge_unique(old_links, links)
+            contradicts_use = _merge_unique(old_contradicts, contradicts)
+            final_body = old_body.strip()
         else:
             projects_use = projects if projects else old_projects
             people_use = people if people else old_people
@@ -700,7 +733,10 @@ def _build_upsert_markdown(
         occurred_val = occurred_arg
         review_val = review_after_arg
         pin_val = bool(pin_setting)
-        confirm_val = True if mtype in {"profile", "person"} else None
+        if confirm_required_setting is not None:
+            confirm_val = confirm_required_setting
+        else:
+            confirm_val = True if mtype in {"profile", "person"} else None
         projects_use = projects
         people_use = people
         tags_use = tags
@@ -763,7 +799,8 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         if review_after_arg and review_after_arg != "never" and not bmi.valid_date(review_after_arg):
             raise ValueError(f"--review-after must be YYYY-MM-DD or `never`; got `{review_after_arg}`")
 
-        projects = split_csv_args(args.projects)
+        projects_arg = split_csv_args(args.projects)
+        projects = _infer_project_slugs(mtype, target_id, projects_arg)
         people = split_csv_args(args.people)
         tags = split_csv_args(args.tags)
         repos = split_csv_args(args.repos)
@@ -776,11 +813,11 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         if supersedes == target_id or target_id in links or target_id in contradicts:
             raise ValueError(f"relation fields cannot point to self `{target_id}`")
 
-        dest_path = target_path_for(mtype, target_id, projects)
+        dest_path_initial = target_path_for(mtype, target_id, projects)
         append_update = (args.append_update or "").strip()
         if append_update and (args.body is not None or args.body_file is not None):
             raise ValueError("--append-update cannot be combined with --body or --body-file")
-        body_in = read_body_input(args.body, args.body_file, required=not bool(append_update))
+        body_in = read_body_input(args.body, args.body_file, required=not (bool(append_update) or bool(args.update)))
 
         # Optional piggyback cold-archive session note
         session_note = ""
@@ -804,6 +841,14 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         warnings: list[str] = []
         entries = bmi.load_entries(errors, warnings)
         by_id = {e.id: e for e in entries if e.id}
+
+        dest_path = dest_path_initial
+        projects_eff = projects
+        if mtype == "project" and not projects_arg and target_id in by_id and by_id[target_id].type == "project":
+            existing_entry = by_id[target_id]
+            dest_path = _assert_safe_repo_path(Path(existing_entry.path).parts)
+            # Pass empty projects so _build_upsert_markdown preserves existing frontmatter projects verbatim.
+            projects_eff = []
 
         is_existing = dest_path.exists() or target_id in by_id
         if is_existing and not (args.update or append_update):
@@ -838,6 +883,8 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             old_entry_path = (ROOT / by_id[supersedes].path).resolve()
 
         dest_backup = dest_path.read_text(encoding="utf-8") if dest_path.exists() else None
+        if dest_backup is None and not append_update and not body_in:
+            raise ValueError("provide content via --body or --body-file (`-` reads stdin) when creating a new record")
         eff_updated = updated_arg or created_arg or today_str
         eff_created = created_arg or eff_updated
         pin_setting: bool | None = True if args.pin else (False if args.no_pin else None)
@@ -856,7 +903,7 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             verified_arg=verified_arg,
             review_after_arg=review_after_arg,
             pin_setting=pin_setting,
-            projects=projects,
+            projects=projects_eff,
             people=people,
             tags=tags,
             repos=repos,
@@ -1359,22 +1406,36 @@ def _normalize_batch_ops(
 
     def _validate_session_item(item: dict[str, object], label: str, *, default_append: bool) -> dict[str, object]:
         _reject_unknown_keys(item, BATCH_SESSION_KEYS, label)
+        stype = _parse_json_str(item, "type").lower()
+        if stype and stype != "session":
+            raise ValueError(f"{label}: session item `type` must be `session`; got `{stype}`")
         slug = _parse_json_str(item, "slug")
+        inferred_date = ""
+        if not slug:
+            raw_sid = _parse_json_str(item, "id").lower()
+            if raw_sid:
+                m_date = re.match(r"^session-(\d{4}-\d{2}-\d{2})-(.+)$", raw_sid)
+                if m_date and bmi.valid_date(m_date.group(1)):
+                    inferred_date = m_date.group(1)
+                    slug = m_date.group(2)
+                else:
+                    slug = re.sub(r"^session-", "", raw_sid)
         if not slug:
             raise ValueError(f"{label}: `slug` is required")
         item_author_raw = _parse_json_str(item, "author") or batch_author
         author = _validate_author(item_author_raw)
-        sdate = _parse_json_str(item, "date", default=batch_date)
+        sdate = _parse_json_str(item, "date", default=inferred_date or batch_date)
         body = _parse_json_multiline(item, "body")
         if not body:
             raise ValueError(f"{label}: `body` cannot be empty")
         title = _parse_json_str(item, "title")
         recall_hint = _parse_json_str(item, "recall_hint")
         projects = _parse_json_str_list(item.get("projects"), f"{label}.projects")
+        people = _parse_json_str_list(item.get("people"), f"{label}.people")
         tags = _parse_json_str_list(item.get("tags"), f"{label}.tags")
         append_flag = _parse_json_bool(item, "append", default=default_append)
         sid, dest = session_path_for(sdate, slug)
-        check_no_secrets("\n".join([title, recall_hint, body]))
+        check_no_secrets("\n".join([title, recall_hint, body, *projects, *people, *tags]))
         return {
             "op": "session",
             "slug": slug,
@@ -1385,6 +1446,7 @@ def _normalize_batch_ops(
             "title": title or slug.replace("-", " ").title(),
             "body": body,
             "projects": projects,
+            "people": people,
             "tags": tags,
             "recall_hint": recall_hint,
             "append": bool(append_flag),
@@ -1395,14 +1457,33 @@ def _normalize_batch_ops(
         if not isinstance(raw_item, dict):
             raise ValueError(f"{label}: each item must be a JSON object")
         op = _parse_json_str(raw_item, "op", default="upsert").lower()
+        if op == "upsert" and _parse_json_str(raw_item, "type").lower() == "session":
+            ops.append(_validate_session_item(raw_item, label, default_append=False))
+            continue
         if op == "upsert":
             _reject_unknown_keys(raw_item, BATCH_UPSERT_KEYS, label)
             target_id = _parse_json_str(raw_item, "id")
             if not target_id:
                 raise ValueError(f"{label}: `id` is required")
+            if not bmi.ID_RE.match(target_id):
+                raise ValueError(f"{label}: invalid `id` `{target_id}`; use lowercase letters, digits, and hyphens")
             mtype = _parse_json_str(raw_item, "type")
-            if mtype not in bmi.TYPES:
+            update_flag = bool(_parse_json_bool(raw_item, "update", default=False))
+            append_update = _parse_json_str(raw_item, "append_update")
+            if mtype:
+                if mtype not in bmi.TYPES:
+                    raise ValueError(f"{label}: unsupported `type` `{mtype}`")
+            elif not (update_flag or append_update):
                 raise ValueError(f"{label}: unsupported `type` `{mtype}`")
+
+            status_val = _parse_json_str(raw_item, "status").lower()
+            if status_val and status_val != "active":
+                raise ValueError(
+                    f'{label}: upsert only writes active records; use op="archive" or `supersedes` '
+                    f'instead of status="{status_val}"'
+                )
+            confirm_required = _parse_json_bool(raw_item, "confirm_required", default=None)
+
             item_author_raw = _parse_json_str(raw_item, "author") or batch_author
             author = _validate_author(item_author_raw)
 
@@ -1423,7 +1504,8 @@ def _normalize_batch_ops(
             if review_after_arg and review_after_arg != "never" and not bmi.valid_date(review_after_arg):
                 raise ValueError(f"{label}: `review_after` must be YYYY-MM-DD or `never`; got `{review_after_arg}`")
 
-            projects = _parse_json_str_list(raw_item.get("projects"), f"{label}.projects")
+            raw_projects = _parse_json_str_list(raw_item.get("projects"), f"{label}.projects")
+            projects = _infer_project_slugs(mtype, target_id, raw_projects)
             people = _parse_json_str_list(raw_item.get("people"), f"{label}.people")
             tags = _parse_json_str_list(raw_item.get("tags"), f"{label}.tags")
             repos = _parse_json_str_list(raw_item.get("repos"), f"{label}.repos")
@@ -1431,17 +1513,16 @@ def _normalize_batch_ops(
             contradicts = _parse_json_str_list(raw_item.get("contradicts"), f"{label}.contradicts")
             supersedes = _parse_json_str(raw_item, "supersedes")
 
-            if repos and mtype != "project":
+            if repos and mtype and mtype != "project":
                 raise ValueError(f"{label}: `repos` is only allowed for type=project")
             if supersedes == target_id or target_id in links or target_id in contradicts:
                 raise ValueError(f"{label}: relation fields cannot point to self `{target_id}`")
 
-            dest_path = target_path_for(mtype, target_id, projects)
-            append_update = _parse_json_str(raw_item, "append_update")
+            dest_path: Path | None = target_path_for(mtype, target_id, projects) if mtype else None
             body_in = _parse_json_multiline(raw_item, "body")
             if append_update and body_in:
                 raise ValueError(f"{label}: `append_update` cannot be combined with `body`")
-            if not append_update and not body_in:
+            if not append_update and not body_in and not update_flag:
                 raise ValueError(f"{label}: provide non-empty `body` or `append_update`")
 
             title = _parse_json_str(raw_item, "title")
@@ -1449,10 +1530,9 @@ def _normalize_batch_ops(
             source = _parse_json_str(raw_item, "source")
             if source not in {"", "chat", "manual", "import"}:
                 raise ValueError(f"{label}: invalid `source` `{source}`")
-            update_flag = bool(_parse_json_bool(raw_item, "update", default=False))
             pin_setting = _parse_json_bool(raw_item, "pin", default=None)
 
-            check_no_secrets("\n".join([title, recall_hint, body_in, append_update]))
+            check_no_secrets("\n".join([title, recall_hint, body_in, append_update, *projects, *people, *tags, *repos]))
 
             # Optional inline piggyback session_note on an upsert item
             session_note = _parse_json_multiline(raw_item, "session_note")
@@ -1477,6 +1557,7 @@ def _normalize_batch_ops(
                     "verified": verified_arg,
                     "review_after": review_after_arg,
                     "projects": projects,
+                    "projects_explicit": bool(raw_projects),
                     "people": people,
                     "tags": tags,
                     "repos": repos,
@@ -1488,6 +1569,7 @@ def _normalize_batch_ops(
                     "append_update": append_update,
                     "update": update_flag,
                     "pin": pin_setting,
+                    "confirm_required": confirm_required,
                     "recall_hint": recall_hint,
                     "source": source,
                     "default_date": batch_date,
@@ -1621,6 +1703,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
             note_body: str,
             projects: list[str],
             tags: list[str],
+            people: list[str] | None = None,
             recall_hint: str,
             append: bool,
         ) -> dict[str, object]:
@@ -1634,6 +1717,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 title=title,
                 note_body=note_body,
                 projects=projects,
+                people=people,
                 tags=tags,
                 recall_hint=recall_hint,
                 append=append,
@@ -1647,10 +1731,37 @@ def cmd_batch(args: argparse.Namespace) -> int:
                 if kind == "upsert":
                     target_id = str(op["id"])
                     mtype = str(op["type"])
-                    dest_path: Path = op["dest"]  # type: ignore[assignment]
+                    dest_opt: Path | None = op["dest"]  # type: ignore[assignment]
                     append_update = str(op["append_update"])
                     update_flag = bool(op["update"])
                     supersedes = str(op["supersedes"])
+                    repos_list = list(op["repos"])  # type: ignore[arg-type]
+
+                    projects_list = list(op["projects"])  # type: ignore[arg-type]
+                    if not mtype or dest_opt is None:
+                        if target_id not in live_by_id:
+                            raise ValueError(
+                                f"`{target_id}` does not exist; specify `type` when creating a new record"
+                            )
+                        existing_abs, existing_parts, existing_type, _ = live_by_id[target_id]
+                        _assert_safe_repo_path(existing_parts)
+                        mtype = existing_type
+                        dest_path = existing_abs
+                        if repos_list and mtype != "project":
+                            raise ValueError(f"`{target_id}`: `repos` is only allowed for type=project")
+                    elif (
+                        mtype == "project"
+                        and not op.get("projects_explicit")
+                        and target_id in live_by_id
+                        and live_by_id[target_id][2] == "project"
+                    ):
+                        existing_abs, existing_parts, _, _ = live_by_id[target_id]
+                        _assert_safe_repo_path(existing_parts)
+                        dest_path = existing_abs
+                        # Preserve existing frontmatter projects instead of overwriting with inferred slug.
+                        projects_list = []
+                    else:
+                        dest_path = dest_opt
 
                     is_existing = dest_path.exists() or target_id in live_by_id
                     if is_existing and not (update_flag or append_update):
@@ -1689,6 +1800,10 @@ def cmd_batch(args: argparse.Namespace) -> int:
                         sup_type = ""
 
                     current_text = dest_path.read_text(encoding="utf-8") if dest_path.exists() else None
+                    if current_text is None and not append_update and not str(op["body"]):
+                        raise ValueError(
+                            f"`{target_id}` does not exist; provide non-empty `body` when creating a new record"
+                        )
                     eff_updated = str(op["updated"]) or str(op["created"]) or str(op["default_date"])
                     eff_created = str(op["created"]) or eff_updated
 
@@ -1706,10 +1821,11 @@ def cmd_batch(args: argparse.Namespace) -> int:
                         verified_arg=str(op["verified"]),
                         review_after_arg=str(op["review_after"]),
                         pin_setting=op["pin"],  # type: ignore[arg-type]
-                        projects=list(op["projects"]),  # type: ignore[arg-type]
+                        confirm_required_setting=op["confirm_required"],  # type: ignore[arg-type]
+                        projects=projects_list,
                         people=list(op["people"]),  # type: ignore[arg-type]
                         tags=list(op["tags"]),  # type: ignore[arg-type]
-                        repos=list(op["repos"]),  # type: ignore[arg-type]
+                        repos=repos_list,
                         links=list(op["links"]),  # type: ignore[arg-type]
                         contradicts=list(op["contradicts"]),  # type: ignore[arg-type]
                         supersedes=supersedes,
@@ -1875,6 +1991,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
                         title=str(op["title"]),
                         note_body=str(op["body"]),
                         projects=list(op["projects"]),  # type: ignore[arg-type]
+                        people=list(op.get("people") or []),  # type: ignore[arg-type]
                         tags=list(op["tags"]),  # type: ignore[arg-type]
                         recall_hint=str(op["recall_hint"]),
                         append=bool(op["append"]),
