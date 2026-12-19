@@ -4,24 +4,30 @@
 
 **面向 AI Agent 的长期记忆 —— 可读、可迁移，用纯 Markdown 保存。**
 
+> **LongMemEval-S 全量 500 题最新成绩：91.0%（455/500）总准确率** · 任务平均 **92.92%**（较 v1.0 基线同口径 **+3.80pp / 净增 19 题**，McNemar *p* = 0.0110）— `v1.2.1`（`03157e7`）第三方可复现评测（[查看明细与口径](#评测)）。
+
 不用数据库，不用向量库，零运行时依赖。Open Long-Term Memory 是一套轻量、可审计的框架：持久事实可在任何编辑器中阅读、用 Git 追踪，并在多台机器间同步。它适用于 Codex、Claude Code，以及其他能读写文件或运行 shell 命令的 Agent；内置一段可直接交给 Agent 的安装提示词。
 
 核心规则很简单：**一个事实一个文件**。YAML frontmatter 是唯一真相，索引和内容地图（MOC）都是由脚本生成的投影。
 
 ## 评测
 
-在 LongMemEval-S 全量 500 题上，第三方可复现评测的总准确率为 **87.2%（436/500）**。
+在 LongMemEval-S 全量 500 题上，对 **v1.2.1（`03157e7`）** 的第三方可复现评测总准确率为 **91.0%（455/500）**，任务平均准确率（六类题型等权平均）为 **92.92%**，拒答子集为 **83.33%（25/30）**。在完全冻结模型、提示词、数据集与裁判口径的前提下，较 v1.0 基线（`c6d6e4b`，87.2%，436/500）净增 **19 题（+3.80 个百分点）**（35 进 / 16 退，McNemar 双侧精确检验 *p* = 0.0110，统计显著）。
 
-| 题型 | 题数 | 答对 | 准确率 |
-|---|---:|---:|---:|
-| single-session-user | 70 | 68 | 97.14% |
-| single-session-preference | 30 | 30 | 100% |
-| single-session-assistant | 56 | 43 | 76.79% |
-| multi-session | 133 | 105 | 78.95% |
-| temporal-reasoning | 133 | 117 | 87.97% |
-| knowledge-update | 78 | 73 | 93.59% |
+| 题型 / 指标 | 题数 | v1.2.1（`03157e7`） | v1.0（`c6d6e4b`） | 变化 |
+|---|---:|---:|---:|---:|
+| **总体（Overall）** | 500 | **455 (91.00%)** | 436 (87.20%) | **+3.80pp** |
+| **任务平均（Task-Avg）** | 6 类 | **92.92%** | 89.07% | **+3.84pp** |
+| single-session-user | 70 | 68 (97.14%) | 68 (97.14%) | 0.00pp |
+| single-session-preference | 30 | 30 (100%) | 30 (100%) | 0.00pp |
+| single-session-assistant | 56 | **52 (92.86%)** | 43 (76.79%) | **+16.07pp** |
+| multi-session | 133 | **110 (82.71%)** | 105 (78.95%) | +3.76pp |
+| temporal-reasoning | 133 | **123 (92.48%)** | 117 (87.97%) | +4.51pp |
+| knowledge-update | 78 | 72 (92.31%) | 73 (93.59%) | -1.28pp |
 
-这是第三方可复现评测（pi + open-long-term-memory + DeepSeek V4.1 Flash，GLM-5.4 判分）；不是官方榜单，得分反映的是整套评测配置，而非框架单独的效果。评测方法、结果和限制见[评测仓库](https://github.com/kulebbb/open-long-term-memory-eval)。
+全量净增的 19 题中有 18 题集中在作答阶段调用了 `memory-ctx.sh query` 的 200 题子集（81.5% → 90.5%，+9.00pp，*p* = 0.00053）；其中 `single-session-assistant` 提升最大（+16.07pp），主要由 `sessions/` 冷归档与检索增强驱动。
+
+这是第三方可复现评测（pi + open-long-term-memory + DeepSeek V4.1 Flash，GLM-5.4 判分）；不是官方榜单或 GPT-4o 裁判口径，得分反映的是整套评测配置，而非框架单独的效果。评测方法、遥测明细和限制见[评测仓库](https://github.com/kulebbb/open-long-term-memory-eval)与 [v1.2.1 全量对比报告](https://github.com/kulebbb/open-long-term-memory-eval/blob/main/results/v1.2.1_full/report_v1.2.1_full.html)。
 
 ## 设计目标
 
