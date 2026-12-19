@@ -4,24 +4,30 @@ English | [简体中文](README.zh-CN.md)
 
 **Long-term memory for AI agents — readable, portable, and stored as plain Markdown.**
 
+> **LongMemEval-S (500 questions) — 91.0% (455/500) overall accuracy** · **92.92%** task-averaged (**+3.80pp / +19 questions** vs. v1.0 baseline, McNemar *p* = 0.0110) — third-party reproducible eval on `v1.2.1` (`03157e7`) ([breakdown & methodology](#evaluation)).
+
 No database, no vector store, no runtime dependencies. Open Long-Term Memory is a small, auditable framework for durable facts that you can read in any editor, version with Git, and sync across machines. Set it up with one prompt for Codex, Claude Code, or other agents that can read files or run shell commands.
 
 The core rule is simple: **one fact per file**. YAML frontmatter is the source of truth; indexes and maps of content are generated projections.
 
 ## Evaluation
 
-On the full LongMemEval-S benchmark (500 questions), a third-party reproducible evaluation scored **87.2% (436/500)** overall accuracy.
+On the full LongMemEval-S benchmark (500 questions), a third-party reproducible evaluation of **v1.2.1 (`03157e7`)** scored **91.0% (455/500)** overall accuracy (**92.92%** task-averaged; **83.33%**, 25/30 on the abstention subset). Under the exact same model, prompts, dataset, and judge, this is a **+3.80pp (+19 questions)** gain over the v1.0 baseline (`c6d6e4b`, 87.2%, 436/500; 35 gains / 16 regressions, two-sided exact McNemar *p* = 0.0110).
 
-| Question type | Questions | Correct | Accuracy |
-|---|---:|---:|---:|
-| single-session-user | 70 | 68 | 97.14% |
-| single-session-preference | 30 | 30 | 100% |
-| single-session-assistant | 56 | 43 | 76.79% |
-| multi-session | 133 | 105 | 78.95% |
-| temporal-reasoning | 133 | 117 | 87.97% |
-| knowledge-update | 78 | 73 | 93.59% |
+| Question type / Metric | Questions | v1.2.1 (`03157e7`) | v1.0 (`c6d6e4b`) | Delta |
+|---|---:|---:|---:|---:|
+| **Overall** | 500 | **455 (91.00%)** | 436 (87.20%) | **+3.80pp** |
+| **Task-averaged** | 6 types | **92.92%** | 89.07% | **+3.84pp** |
+| single-session-user | 70 | 68 (97.14%) | 68 (97.14%) | 0.00pp |
+| single-session-preference | 30 | 30 (100%) | 30 (100%) | 0.00pp |
+| single-session-assistant | 56 | **52 (92.86%)** | 43 (76.79%) | **+16.07pp** |
+| multi-session | 133 | **110 (82.71%)** | 105 (78.95%) | +3.76pp |
+| temporal-reasoning | 133 | **123 (92.48%)** | 117 (87.97%) | +4.51pp |
+| knowledge-update | 78 | 72 (92.31%) | 73 (93.59%) | -1.28pp |
 
-The evaluation is third-party and reproducible (pi + open-long-term-memory + DeepSeek V4.1 Flash, judged by GLM-5.4). It is not an official leaderboard, and the score reflects the full evaluated setup rather than the framework alone. See the [evaluation repository](https://github.com/kulebbb/open-long-term-memory-eval) for methodology, results, and limitations.
+18 of the 19 net gains come from the 200 questions where the agent invoked `memory-ctx.sh query` during answering (81.5% → 90.5%, +9.00pp, *p* = 0.00053), with the largest jump on `single-session-assistant` (+16.07pp) driven by the `sessions/` cold archive and retrieval improvements.
+
+The evaluation is third-party and reproducible (pi + open-long-term-memory + DeepSeek V4.1 Flash, judged by GLM-5.4). It is not an official leaderboard or GPT-4o judge score, and the result reflects the full evaluated setup rather than the framework alone. See the [evaluation repository](https://github.com/kulebbb/open-long-term-memory-eval) and the [v1.2.1 full comparison report](https://github.com/kulebbb/open-long-term-memory-eval/blob/main/results/v1.2.1_full/report_v1.2.1_full.html) for methodology, telemetry, and limitations.
 
 ## Why this exists
 
